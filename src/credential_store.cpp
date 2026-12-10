@@ -54,6 +54,7 @@ constexpr UINT kClipboardAutoClearMs = 30000u;                   // 30 seconds
 constexpr UINT kClipboardClearRetryMs = 250u;                    // 250 ms retry when clipboard is busy
 constexpr int kClipboardClearMaxRetries = 5;
 constexpr int kMoveFileMaxRetries = 5;
+constexpr int kLoadFileMaxRetries = 4;
 constexpr DWORD kVaultMutexTimeoutMs = 5000u;
 constexpr const wchar_t* kVaultMutexName = L"Local\\Clean4399_VaultLock";
 constexpr const wchar_t* kVaultDescription = L"Clean4399Vault";
@@ -107,6 +108,9 @@ void SecureWipeVector(std::vector<T>& buf) noexcept {
     static_assert(std::is_trivially_copyable_v<T> &&
                       std::is_nothrow_default_constructible_v<T>,
                   "SecureWipeVector requires a trivially copyable, nothrow default-constructible element type");
+    if (buf.capacity() > buf.size()) {
+        buf.resize(buf.capacity());
+    }
     if (!buf.empty()) {
         SecureZeroMemory(buf.data(), buf.size() * sizeof(T));
     }
@@ -550,9 +554,65 @@ void EnsureDirectoryRecursive(const std::wstring& dir) {
     CreateDirectoryW(current.c_str(), nullptr);
 }
 
+bool IsSafeLocalAbsoluteDir(const std::wstring& path) {
+    if (path.size() < 3) {
+        return false;
+    }
+    const wchar_t drive = path[0];
+    const bool is_alpha = (drive >= L'A' && drive <= L'Z') || (drive >= L'a' && drive <= L'z');
+    if (!is_alpha || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/')) {
+        return false;
+    }
+    size_t i = 3;
+    while (i < path.size()) {
+        while (i < path.size() && (path[i] == L'\\' || path[i] == L'/')) {
+            ++i;
+        }
+        if (i >= path.size()) {
+            break;
+        }
+        const size_t start = i;
+        while (i < path.size() && path[i] != L'\\' && path[i] != L'/') {
+            ++i;
+        }
+        const size_t seg_len = i - start;
+        if (seg_len == 2 && path[start] == L'.' && path[start + 1] == L'.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::wstring GetParentDirectory(const std::wstring& path) {
+    const size_t pos = path.find_last_of(L"\\/");
+    if (pos == std::wstring::npos || pos == 0) {
+        return L"";
+    }
+    return path.substr(0, pos);
+}
+
+bool VerifyRegularDiskFileHandle(HANDLE handle) {
+    if (handle == INVALID_HANDLE_VALUE || handle == nullptr) {
+        return false;
+    }
+    if (GetFileType(handle) != FILE_TYPE_DISK) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION file_info = {};
+    if (!GetFileInformationByHandle(handle, &file_info)) {
+        return false;
+    }
+    if ((file_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        (file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+    return true;
+}
+
 std::wstring GetVaultFilePath(bool create_dir) {
     std::wstring base = GetAppDataDir();
-    if (base.empty()) {
+    if (!IsSafeLocalAbsoluteDir(base)) {
+        base.clear();
         constexpr DWORD kMaxEnvPathChars = 32768u;
         const DWORD required = GetEnvironmentVariableW(L"APPDATA", nullptr, 0);
         if (required > 1 && required <= kMaxEnvPathChars) {
@@ -560,22 +620,28 @@ std::wstring GetVaultFilePath(bool create_dir) {
             const DWORD written = GetEnvironmentVariableW(L"APPDATA", &env_buf[0], required);
             if (written > 0 && written < required) {
                 env_buf.resize(static_cast<size_t>(written));
-                base = std::move(env_buf);
+                if (IsSafeLocalAbsoluteDir(env_buf)) {
+                    base = std::move(env_buf);
+                }
             }
         }
         if (base.empty()) {
-            base = GetExeDir();
+            std::wstring exe_dir = GetExeDir();
+            if (IsSafeLocalAbsoluteDir(exe_dir)) {
+                base = std::move(exe_dir);
+            }
         }
+    }
+
+    if (base.empty()) {
+        return L"";
     }
 
     while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) {
         base.pop_back();
     }
     if (base.empty()) {
-        base = GetExeDir();
-        while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) {
-            base.pop_back();
-        }
+        return L"";
     }
 
     const std::wstring app_folder = L"Clean4399Launcher";
@@ -878,20 +944,62 @@ bool LoadAccountsLocked(
 
     std::vector<uint8_t> cipher_buf;
     const std::wstring vault_path = GetVaultFilePath(false);
-    ScopedFileHandle file(CreateFileW(
-        vault_path.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr));
+    if (vault_path.empty()) {
+        return false;
+    }
 
-    if (!file.IsValid()) {
+    const std::wstring parent_dir = GetParentDirectory(vault_path);
+    if (parent_dir.empty()) {
+        return false;
+    }
+    const DWORD parent_attrs = GetFileAttributesW(parent_dir.c_str());
+    if (parent_attrs != INVALID_FILE_ATTRIBUTES) {
+        if ((parent_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            (parent_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            return false;
+        }
+    } else {
+        const DWORD parent_err = GetLastError();
+        if (parent_err == ERROR_FILE_NOT_FOUND || parent_err == ERROR_PATH_NOT_FOUND) {
+            return true;
+        }
+    }
+
+    const DWORD vault_attrs = GetFileAttributesW(vault_path.c_str());
+    if (vault_attrs != INVALID_FILE_ATTRIBUTES &&
+        ((vault_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+         (vault_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
+        return false;
+    }
+
+    ScopedFileHandle file;
+    for (int attempt = 0; attempt <= kLoadFileMaxRetries; ++attempt) {
+        file.Reset(CreateFileW(
+            vault_path.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr));
+        if (file.IsValid()) {
+            break;
+        }
         const DWORD err = GetLastError();
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
             return true;
         }
+        if (attempt < kLoadFileMaxRetries &&
+            (err == ERROR_SHARING_VIOLATION ||
+             err == ERROR_LOCK_VIOLATION ||
+             err == ERROR_ACCESS_DENIED)) {
+            Sleep(25u * static_cast<DWORD>(attempt + 1));
+            continue;
+        }
+        return false;
+    }
+
+    if (!file.IsValid() || !VerifyRegularDiskFileHandle(file.Get())) {
         return false;
     }
 
@@ -1018,6 +1126,26 @@ bool SaveAccountsLocked(const std::vector<AccountEntry>& accounts) {
     }
 
     const std::wstring vault_path = GetVaultFilePath(true);
+    if (vault_path.empty()) {
+        return false;
+    }
+    const std::wstring parent_dir = GetParentDirectory(vault_path);
+    if (parent_dir.empty()) {
+        return false;
+    }
+    const DWORD parent_attrs = GetFileAttributesW(parent_dir.c_str());
+    if (parent_attrs == INVALID_FILE_ATTRIBUTES ||
+        (parent_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (parent_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return false;
+    }
+    const DWORD pre_vault_attrs = GetFileAttributesW(vault_path.c_str());
+    if (pre_vault_attrs != INVALID_FILE_ATTRIBUTES &&
+        ((pre_vault_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+         (pre_vault_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
+        return false;
+    }
+
     // Restrict temp vault file to current user + NT AUTHORITY\SYSTEM atomically at creation time
     // (best-effort; falls back to nullptr on failure to preserve non-admin/portable compatibility).
     ScopedCurrentUserFileSecurity file_security;
@@ -1032,7 +1160,7 @@ bool SaveAccountsLocked(const std::vector<AccountEntry>& accounts) {
             0,
             sa,
             CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             nullptr));
         if (file.IsValid()) {
             break;
@@ -1049,7 +1177,7 @@ bool SaveAccountsLocked(const std::vector<AccountEntry>& accounts) {
                 0,
                 nullptr,
                 CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                 nullptr));
             if (file.IsValid()) {
                 break;
@@ -1064,6 +1192,11 @@ bool SaveAccountsLocked(const std::vector<AccountEntry>& accounts) {
     if (!file.IsValid()) {
         return false;
     }
+    if (!VerifyRegularDiskFileHandle(file.Get())) {
+        file.Close();
+        DeleteFileW(temp_path.c_str());
+        return false;
+    }
 
     const bool write_ok = WriteAllToFile(file.Get(), out_blob.pbData, static_cast<size_t>(out_blob.cbData));
     const BOOL flush_ok = write_ok ? FlushFileBuffers(file.Get()) : FALSE;
@@ -1074,19 +1207,54 @@ bool SaveAccountsLocked(const std::vector<AccountEntry>& accounts) {
         return false;
     }
 
-    // If an existing vault file is marked read-only, clear FILE_ATTRIBUTE_READONLY before atomic replacement.
+    const DWORD parent_attrs_before_move = GetFileAttributesW(parent_dir.c_str());
+    if (parent_attrs_before_move == INVALID_FILE_ATTRIBUTES ||
+        (parent_attrs_before_move & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (parent_attrs_before_move & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        DeleteFileW(temp_path.c_str());
+        return false;
+    }
+
+    // Reject reparse points/directories on target vault.dat and clear READONLY if needed before atomic replacement.
     bool cleared_readonly = false;
     DWORD original_target_attrs = INVALID_FILE_ATTRIBUTES;
     const DWORD existing_attrs = GetFileAttributesW(vault_path.c_str());
-    if (existing_attrs != INVALID_FILE_ATTRIBUTES &&
-        (existing_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
-        (existing_attrs & FILE_ATTRIBUTE_READONLY) != 0) {
-        const DWORD writable_attrs = existing_attrs & ~FILE_ATTRIBUTE_READONLY;
-        if (SetFileAttributesW(
-                vault_path.c_str(),
-                (writable_attrs != 0u) ? writable_attrs : FILE_ATTRIBUTE_NORMAL)) {
-            cleared_readonly = true;
-            original_target_attrs = existing_attrs;
+    if (existing_attrs != INVALID_FILE_ATTRIBUTES) {
+        if ((existing_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            (existing_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            DeleteFileW(temp_path.c_str());
+            return false;
+        }
+        ScopedFileHandle existing_file(CreateFileW(
+            vault_path.c_str(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr));
+        if (existing_file.IsValid()) {
+            if (!VerifyRegularDiskFileHandle(existing_file.Get())) {
+                existing_file.Close();
+                DeleteFileW(temp_path.c_str());
+                return false;
+            }
+            existing_file.Close();
+        } else {
+            const DWORD open_err = GetLastError();
+            if (open_err != ERROR_FILE_NOT_FOUND && open_err != ERROR_PATH_NOT_FOUND) {
+                DeleteFileW(temp_path.c_str());
+                return false;
+            }
+        }
+        if ((existing_attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+            const DWORD writable_attrs = existing_attrs & ~FILE_ATTRIBUTE_READONLY;
+            if (SetFileAttributesW(
+                    vault_path.c_str(),
+                    (writable_attrs != 0u) ? writable_attrs : FILE_ATTRIBUTE_NORMAL)) {
+                cleared_readonly = true;
+                original_target_attrs = existing_attrs;
+            }
         }
     }
 
@@ -1242,16 +1410,20 @@ VOID CALLBACK ClipboardClearTimerProc(HWND /*hwnd*/, UINT /*uMsg*/, UINT_PTR idE
     g_clipboard_clear_retries = 0;
 }
 
-void ScheduleClipboardAutoClear() {
+bool ScheduleClipboardAutoClear() {
     if (g_clipboard_timer_id != 0) {
         KillTimer(nullptr, g_clipboard_timer_id);
         g_clipboard_timer_id = 0;
     }
     g_clipboard_clear_retries = 0;
     g_clipboard_timer_id = SetTimer(nullptr, 0, kClipboardAutoClearMs, ClipboardClearTimerProc);
+    return g_clipboard_timer_id != 0;
 }
 
-bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
+bool CopyTextToClipboard(HWND owner, const std::wstring& text, bool* out_auto_clear_scheduled = nullptr) {
+    if (out_auto_clear_scheduled) {
+        *out_auto_clear_scheduled = false;
+    }
     const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
     if (!hmem) {
@@ -1309,7 +1481,10 @@ bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
     const DWORD seq_number = GetClipboardSequenceNumber();
     g_clipboard_state.store(PackClipboardState(true, seq_number), std::memory_order_release);
     CloseClipboard();
-    ScheduleClipboardAutoClear();
+    const bool scheduled = ScheduleClipboardAutoClear();
+    if (out_auto_clear_scheduled) {
+        *out_auto_clear_scheduled = scheduled;
+    }
     return true;
 }
 
@@ -1341,6 +1516,9 @@ std::wstring ReadTrimmedControlText(HWND ctrl) {
     ScopedWStringWiper raw_guard(raw);
     return TrimWhitespace(raw);
 }
+
+struct AccountDialogState;
+void DestroyDialogFonts(AccountDialogState* st);
 
 struct AccountDialogState {
     HWND hwnd = nullptr;
@@ -1374,6 +1552,7 @@ struct AccountDialogState {
     bool closed = false;
 
     ~AccountDialogState() {
+        DestroyDialogFonts(this);
         if (owns_icon_big && icon_big) {
             DestroyIcon(icon_big);
             icon_big = nullptr;
@@ -2010,10 +2189,19 @@ void HandleCopyField(AccountDialogState* st, bool copy_password) {
         return;
     }
     const std::wstring& value = copy_password ? entry.password : entry.username;
-    if (CopyTextToClipboard(st->hwnd, value)) {
-        SetDialogStatus(
-            st,
-            copy_password ? L"已复制密码到剪贴板（30秒后自动清空）" : L"已复制用户名到剪贴板（30秒后自动清空）");
+    bool auto_clear_scheduled = false;
+    if (CopyTextToClipboard(st->hwnd, value, &auto_clear_scheduled)) {
+        if (auto_clear_scheduled) {
+            SetDialogStatus(
+                st,
+                copy_password ? L"已复制密码到剪贴板（30秒后自动清空）" : L"已复制用户名到剪贴板（30秒后自动清空）");
+        } else {
+            SetDialogStatus(
+                st,
+                copy_password
+                    ? L"已复制密码到剪贴板（自动清空定时器启动失败，请粘贴后手动清空剪贴板）"
+                    : L"已复制用户名到剪贴板（自动清空定时器启动失败，请粘贴后手动清空剪贴板）");
+        }
     } else {
         MessageBoxW(st->hwnd, L"无法打开系统剪贴板，请重试。", L"错误", MB_OK | MB_ICONERROR);
     }
@@ -2480,9 +2668,13 @@ void FlushPendingClipboardClear() {
         g_clipboard_timer_id = 0;
     }
     const DWORD expected_seq = UnpackClipboardSeq(state);
-    if (GetClipboardSequenceNumber() == expected_seq) {
+    bool clear_completed = false;
+    if (GetClipboardSequenceNumber() != expected_seq) {
+        clear_completed = true;
+    } else {
         for (int attempt = 0; attempt <= kClipboardClearMaxRetries; ++attempt) {
             if (GetClipboardSequenceNumber() != expected_seq) {
+                clear_completed = true;
                 break;
             }
             if (OpenClipboard(nullptr)) {
@@ -2490,6 +2682,7 @@ void FlushPendingClipboardClear() {
                     EmptyClipboard();
                 }
                 CloseClipboard();
+                clear_completed = true;
                 break;
             }
             if (attempt < kClipboardClearMaxRetries) {
@@ -2497,7 +2690,9 @@ void FlushPendingClipboardClear() {
             }
         }
     }
-    g_clipboard_state.store(0ull, std::memory_order_release);
+    if (clear_completed) {
+        g_clipboard_state.store(0ull, std::memory_order_release);
+    }
     g_clipboard_clear_retries = 0;
 }
 
