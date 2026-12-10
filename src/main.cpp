@@ -5,6 +5,7 @@
 #include "game_window.h"
 #include "launcher_ui.h"
 #include "resource.h"
+#include "url_4399_common.h"
 
 #include <commctrl.h>
 #include <ole2.h>
@@ -14,6 +15,7 @@
 #include <climits>
 #include <cwchar>
 #include <exception>
+#include <string_view>
 
 #ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
 #define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
@@ -312,7 +314,8 @@ bool IsAsciiAlphaNum(wchar_t ch) {
            (ch >= L'a' && ch <= L'z');
 }
 
-bool IsValidHttpUrl(const wchar_t* url) {
+bool ExtractValidatedHttpUrlHost(const wchar_t* url, std::wstring_view& out_host) {
+    out_host = {};
     if (!url || url[0] == L'\0') {
         return false;
     }
@@ -416,7 +419,48 @@ bool IsValidHttpUrl(const wchar_t* url) {
     if (label_len == 0 || label_len > 63 || prev_ch == L'-') {
         return false;
     }
+    out_host = std::wstring_view(auth_start, host_len);
     return true;
+}
+
+bool IsValidHttpUrl(const wchar_t* url) {
+    std::wstring_view host;
+    return ExtractValidatedHttpUrlHost(url, host);
+}
+
+bool IsInitialUrlAllowedForGame(const clean4399::GameEntry& target,
+                                const std::wstring& initial_url) {
+    if (initial_url.empty()) {
+        return true;
+    }
+    std::wstring_view initial_host;
+    if (!ExtractValidatedHttpUrlHost(initial_url.c_str(), initial_host)) {
+        return false;
+    }
+
+    if (target.type == 1) {
+        return c499::Is4399DomainHost(initial_host) &&
+               c499::Is4399CacheUrl(initial_url.c_str());
+    }
+    if (target.type == 3) {
+        const std::wstring* configured_urls[] = {
+            &target.url,
+            &target.real_url,
+            &target.src,
+        };
+        for (const std::wstring* cfg_url : configured_urls) {
+            if (!cfg_url || cfg_url->empty()) {
+                continue;
+            }
+            std::wstring_view cfg_host;
+            if (ExtractValidatedHttpUrlHost(cfg_url->c_str(), cfg_host) &&
+                c499::EqualsAsciiCaseInsensitive(initial_host, cfg_host)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
 }
 
 // Parses command line for "--play <id>" / "--play=<id>" and optional "--url <url>" / "--url=<url>".
@@ -560,6 +604,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/,
         if (has_play_arg) {
             auto it = catalog.games.find(play_id);
             if (it != catalog.games.end()) {
+                if (!initial_url.empty() && !IsInitialUrlAllowedForGame(it->second, initial_url)) {
+                    initial_url.clear();
+                }
                 PrivateFlashGuard flash_guard;
                 exit_code = clean4399::RunGameWindow(hInstance, it->second, settings, initial_url);
             } else {
