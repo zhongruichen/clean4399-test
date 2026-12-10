@@ -4,8 +4,9 @@ Clean4399Launcher Automated PE Security & Purity Audit Tool
 Scans one or more compiled Windows PE executables using `pefile` and verifies:
   1. Valid 32-bit x86 Windows GUI PE structure
   2. No UPX or common packer signatures / section names
-  3. Normal overall Shannon entropy (< 7.0) and per-section entropy (<= 7.2; .rsrc <= 7.8)
-  4. No unauthenticated PE overlay data (validating Authenticode WIN_CERTIFICATE headers)
+  3. Normal overall Shannon entropy (< 7.0) and per-section entropy (<= 7.2; non-executable .rsrc <= 7.8),
+     plus no writable+executable (RWX) PE sections
+  4. No unauthenticated PE overlay data (validating Authenticode WIN_CERTIFICATE headers & DER SEQUENCE)
   5. No Cheat Engine / speedhack / ESPI11 / WinSock2 / mimalloc / Ruffle artifacts
   6. No banned DLLs (speedhack, ESPI11, mimalloc, WS2_32.dll, etc.) in IAT or delay imports
   7. No dangerous cross-process injection, service, or autorun APIs/strings
@@ -58,6 +59,9 @@ IMAGE_FILE_RELOCS_STRIPPED = 0x0001
 IMAGE_FILE_LARGE_ADDRESS_AWARE = 0x0020
 IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE = 0x0040
 IMAGE_DLLCHARACTERISTICS_NX_COMPAT = 0x0100
+
+IMAGE_SCN_MEM_EXECUTE = 0x20000000
+IMAGE_SCN_MEM_WRITE = 0x80000000
 
 WIN_CERT_REVISION_2_0 = 0x0200
 WIN_CERT_TYPE_PKCS_SIGNED_DATA = 0x0002
@@ -555,22 +559,67 @@ def collect_imports(pe: pefile.PE) -> Tuple[List[str], List[str], Dict[str, List
 
 
 def is_valid_win_certificate_table(raw_data: bytes, sec_offset: int, sec_size: int) -> bool:
-    """Validate WIN_CERTIFICATE header(s) (dwLength, wRevision==0x0200, wCertificateType==0x0002)."""
-    if sec_size < 8 or sec_offset < 0 or sec_offset + sec_size > len(raw_data):
+    """Validate WIN_CERTIFICATE header(s), ASN.1 DER SEQUENCE envelope, and 8-byte alignment zero padding."""
+    if sec_size <= 8 or sec_offset < 0 or sec_offset + sec_size > len(raw_data):
         return False
 
     pos = 0
     cert_count = 0
     while pos < sec_size:
-        if sec_size - pos < 8:
+        if sec_size - pos <= 8:
             return False
         dw_length, w_revision, w_cert_type = struct.unpack_from("<IHH", raw_data, sec_offset + pos)
-        if dw_length < 8 or pos + dw_length > sec_size:
+        if dw_length <= 8 or pos + dw_length > sec_size:
             return False
         if w_revision != WIN_CERT_REVISION_2_0 or w_cert_type != WIN_CERT_TYPE_PKCS_SIGNED_DATA:
             return False
+
+        # Validate bCertificate starts with a well-formed ASN.1 DER SEQUENCE (tag 0x30)
+        # whose total length fits within (dw_length - 8) with at most 7 zero padding bytes.
+        cert_start = sec_offset + pos + 8
+        cert_body_len = dw_length - 8
+        if cert_body_len < 2 or raw_data[cert_start] != 0x30:
+            return False
+
+        len_byte = raw_data[cert_start + 1]
+        if len_byte < 0x80:
+            der_header_len = 2
+            der_content_len = len_byte
+        elif len_byte == 0x80:
+            # Indefinite-length BER encoding is forbidden in DER.
+            return False
+        else:
+            num_len_bytes = len_byte & 0x7F
+            if num_len_bytes == 0 or num_len_bytes > 4 or 2 + num_len_bytes > cert_body_len:
+                return False
+            # Enforce minimal DER length encoding (no leading zero byte, value >= 0x80).
+            if raw_data[cert_start + 2] == 0x00:
+                return False
+            der_content_len = int.from_bytes(
+                raw_data[cert_start + 2 : cert_start + 2 + num_len_bytes], "big"
+            )
+            if der_content_len < 0x80:
+                return False
+            der_header_len = 2 + num_len_bytes
+
+        der_total_len = der_header_len + der_content_len
+        if der_content_len == 0 or der_total_len > cert_body_len:
+            return False
+
+        # Verify trailing bytes from end of DER SEQUENCE through the 8-byte alignment boundary
+        # are strictly 0x00 padding (at most 7 bytes).
+        aligned_len = (dw_length + 7) & ~7
+        entry_end = min(pos + aligned_len, sec_size)
+        pad_start = cert_start + der_total_len
+        pad_end = sec_offset + entry_end
+        pad_len = pad_end - pad_start
+        if pad_len < 0 or pad_len > 7:
+            return False
+        if any(b != 0 for b in raw_data[pad_start:pad_end]):
+            return False
+
         cert_count += 1
-        pos += (dw_length + 7) & ~7
+        pos += aligned_len
 
     return cert_count > 0
 
@@ -652,21 +701,31 @@ def audit_pe(filepath: str, expect_version: Optional[str] = None) -> Dict[str, A
         sections_info = []
         packer_section_hits = []
         high_entropy_sections = []
+        rwx_sections = []
         for sec in pe.sections:
             sec_name = sec.Name.decode("utf-8", errors="replace").rstrip("\x00")
             sec_entropy = sec.get_entropy()
+            sec_chars = int(sec.Characteristics)
+            sec_is_exec = bool(sec_chars & IMAGE_SCN_MEM_EXECUTE)
+            sec_is_write = bool(sec_chars & IMAGE_SCN_MEM_WRITE)
             sections_info.append({
                 "name": sec_name,
                 "virtual_size": sec.Misc_VirtualSize,
                 "raw_size": sec.SizeOfRawData,
                 "entropy": round(sec_entropy, 4),
+                "characteristics": f"0x{sec_chars:08X}",
             })
             if any(pat in sec_name.lower() for pat in PACKER_SECTION_PATTERNS):
                 packer_section_hits.append(sec_name)
+            if sec_is_exec and sec_is_write:
+                rwx_sections.append({
+                    "name": sec_name,
+                    "characteristics": f"0x{sec_chars:08X}",
+                })
             if sec.SizeOfRawData > 0:
                 sec_limit = (
                     MAX_RSRC_SECTION_ENTROPY
-                    if sec_name.lower() == ".rsrc"
+                    if (sec_name.lower() == ".rsrc" and not sec_is_exec)
                     else MAX_SECTION_ENTROPY
                 )
                 if sec_entropy > sec_limit:
@@ -685,8 +744,9 @@ def audit_pe(filepath: str, expect_version: Optional[str] = None) -> Dict[str, A
 
         no_upx_pass = (len(packer_section_hits) == 0) and (len(upx_marker_hits) == 0)
 
-        # 3. Entropy Check (overall < 7.0, non-.rsrc <= 7.2, .rsrc <= 7.8)
+        # 3. Entropy Check (overall < 7.0, non-.rsrc or executable sections <= 7.2, non-executable .rsrc <= 7.8)
         entropy_pass = (overall_entropy < MAX_OVERALL_ENTROPY) and (len(high_entropy_sections) == 0)
+        no_rwx_sections_pass = len(rwx_sections) == 0
 
         # 4. PE Overlay Check (distinguishing valid Authenticode security directory from unauthenticated overlay)
         overlay_info = analyze_overlay_and_security_dir(pe, raw_data)
@@ -996,6 +1056,14 @@ def audit_pe(filepath: str, expect_version: Optional[str] = None) -> Dict[str, A
                 "passed": security_flags_pass,
                 "detail": security_flags_detail,
             },
+            {
+                "id": "no_rwx_sections",
+                "name": "No Writable+Executable (RWX) PE Sections",
+                "passed": no_rwx_sections_pass,
+                "detail": "Clean (no RWX sections detected)"
+                if no_rwx_sections_pass
+                else f"RWX sections detected: {rwx_sections}",
+            },
         ]
 
         version_check_info: Optional[Dict[str, Any]] = None
@@ -1089,6 +1157,7 @@ def audit_pe(filepath: str, expect_version: Optional[str] = None) -> Dict[str, A
             "sha256": file_sha256,
             "overall_entropy": round(overall_entropy, 4),
             "high_entropy_sections": high_entropy_sections,
+            "rwx_sections": rwx_sections,
             "overlay_bytes": unauth_overlay_bytes,
             "authenticode_bytes": authenticode_bytes,
             "imported_dll_count": len(all_imported_dlls),
@@ -1116,6 +1185,7 @@ def make_error_result(filepath: str, error_msg: str) -> Dict[str, Any]:
         "sha256": None,
         "overall_entropy": None,
         "high_entropy_sections": [],
+        "rwx_sections": [],
         "overlay_bytes": None,
         "authenticode_bytes": None,
         "imported_dll_count": 0,
