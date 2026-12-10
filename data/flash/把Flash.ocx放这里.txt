@@ -1,0 +1,35 @@
+====================================================================
+  Clean4399Launcher v3.3.49 — 私有免注册 Flash.ocx 放置说明
+====================================================================
+
+【使用方法】
+只需将一份干净的、单文件 32 位（x86）Flash ActiveX 控件（Flash.ocx
+或 Flash32_*.ocx）直接复制到当前目录（data\flash\）中即可：
+
+    data\flash\Flash.ocx   （或 data\flash\Flash32_xx_0_0_xxx.ocx）
+
+放好后，无需运行任何安装程序，也无需以管理员身份执行 regsvr32 注册，
+直接双击根目录的 SafeLaunchGuard.exe 启动游戏即可自动识别并启用。
+
+【安全隔离原理（不污染系统）】
+1. 进程内私有加载：启动器通过进程内 CoRegisterClassObject 配合会话级
+   临时 HKCU 注册键加载 Shockwave Flash 控件（CLSID:
+   {D27CDB6E-AE6D-11CF-96B8-444553540000}）。
+2. 零系统安装、零 HKLM 写入：不会向系统级注册表（HKLM）写入任何键值，
+   不会向 Windows 系统目录复制文件，也不需要 UAC 管理员权限；仅在运行期
+   写入会话级临时 HKCU 注册键，退出时通过跨进程锁自动清理。
+3. 无 Flash 中心、无后台常驻服务：不需要安装会捆绑“Flash 中心”或
+   FlashHelperService 后台服务的官方/代理安装包；游戏关闭时，临时 HKCU
+   键与控件随进程退出自动清理并卸载，系统零残留。
+4. 100% 原生兼容性：使用真正的 Flash ActiveX 内核渲染（非 Ruffle
+   模拟器），完整兼容《造梦西游》《爆枪突击》等经典 4399 页游的账号
+   登录与云存档读写，避免模拟器兼容问题导致存档异常。
+
+【注意事项】
+- 必须使用 32 位（x86）ActiveX 版 .ocx 文件（不要放入 64 位版本，也
+  不要放入 Chrome/Edge 用的 pepflashplayer.dll 或 NPAPI 版 .dll）。
+- 请勿运行任何来历不明的 Flash 一键安装包；仅提取干净的单文件
+  Flash.ocx 放入本目录即可。
+- 若希望在玩《永劫无间》等大型网游时连磁盘上也不留明文 Flash.ocx，
+  放好文件后可在根目录运行 `SafeLaunchGuard.exe --pack` 开启冷存储
+  模式（打包为 launcher.pkg，游玩时临时释放、退出即粉碎）。

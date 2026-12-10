@@ -1,0 +1,9 @@
+worktrees/
+obj/
+build/
+build_test/
+*.o
+*.d
+*.tmp
+__pycache__/
+*.pyc
