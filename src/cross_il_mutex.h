@@ -150,16 +150,9 @@ inline HANDLE OpenExistingCrossIlMutex(const wchar_t* mutex_name,
         out_error = ERROR_INVALID_PARAMETER;
         return nullptr;
     }
+    // Require both SYNCHRONIZE and MUTEX_MODIFY_STATE so WaitForSingleObject
+    // never acquires a handle that lacks permission to call ReleaseMutex().
     HANDLE h = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, mutex_name);
-    if (h != nullptr) {
-        return h;
-    }
-    const DWORD first_err = GetLastError();
-    if (first_err == ERROR_FILE_NOT_FOUND) {
-        out_error = first_err;
-        return nullptr;
-    }
-    h = OpenMutexW(SYNCHRONIZE, FALSE, mutex_name);
     if (h == nullptr) {
         out_error = GetLastError();
     }

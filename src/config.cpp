@@ -13,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <locale>
+#include <memory>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -24,6 +25,8 @@ namespace {
 
 constexpr UINT kCodePageGbk = 936;
 constexpr int kMaxJsonDepth = 64;
+constexpr size_t kMaxJsonNodes = 200000u;
+constexpr size_t kMaxConfigFileBytes = 4u * 1024u * 1024u;
 constexpr int kMaxGameDimension = 16384;
 constexpr DWORD kConfigMutexTimeoutMs = 5000u;
 constexpr const wchar_t* kConfigMutexName = L"Local\\Clean4399_ConfigLock";
@@ -354,7 +357,10 @@ private:
     HANDLE h_ = INVALID_HANDLE_VALUE;
 };
 
-bool ReadAllBytes(const std::wstring& path, std::string& out_bytes, DWORD* out_last_error = nullptr) {
+bool ReadAllBytes(const std::wstring& path,
+                  std::string& out_bytes,
+                  DWORD* out_last_error = nullptr,
+                  size_t max_bytes = kMaxConfigFileBytes) {
     if (out_last_error) {
         *out_last_error = ERROR_SUCCESS;
     }
@@ -375,12 +381,11 @@ bool ReadAllBytes(const std::wstring& path, std::string& out_bytes, DWORD* out_l
         return false;
     }
 
-    constexpr size_t kMaxReadBytes = 32u * 1024u * 1024u;
     constexpr size_t kChunkBytes = 16u * 1024u;
 
     LARGE_INTEGER size_hint{};
     if (GetFileSizeEx(file.Get(), &size_hint) && size_hint.QuadPart > 0) {
-        if (static_cast<uint64_t>(size_hint.QuadPart) > kMaxReadBytes) {
+        if (static_cast<uint64_t>(size_hint.QuadPart) > max_bytes) {
             if (out_last_error) {
                 *out_last_error = ERROR_FILE_TOO_LARGE;
             }
@@ -403,7 +408,7 @@ bool ReadAllBytes(const std::wstring& path, std::string& out_bytes, DWORD* out_l
         if (read_now == 0) {
             break;
         }
-        if (static_cast<size_t>(read_now) > kMaxReadBytes - out_bytes.size()) {
+        if (static_cast<size_t>(read_now) > max_bytes - out_bytes.size()) {
             if (out_last_error) {
                 *out_last_error = ERROR_FILE_TOO_LARGE;
             }
@@ -888,14 +893,20 @@ bool IsKnownGameField(const std::string& key) {
 struct JsonValue {
     enum class Type { Null, Bool, Int, Double, String, Array, Object };
 
+    using ArrayStorage = std::vector<JsonValue>;
+    using ObjectEntriesStorage = std::vector<std::pair<std::string, JsonValue>>;
+    struct ObjectStorage {
+        ObjectEntriesStorage entries;
+        std::unordered_map<std::string, size_t> index;
+    };
+
     Type type = Type::Null;
     bool bool_val = false;
     int64_t int_val = 0;
     double double_val = 0.0;
     std::string str_val;
-    std::vector<JsonValue> arr_val;
-    std::vector<std::pair<std::string, JsonValue>> obj_val;
-    std::unordered_map<std::string, size_t> obj_index;
+    std::unique_ptr<ArrayStorage> arr_val;
+    std::unique_ptr<ObjectStorage> obj_val;
 
     static JsonValue MakeNull() { return JsonValue{}; }
     static JsonValue MakeBool(bool b) {
@@ -934,29 +945,61 @@ struct JsonValue {
         return v;
     }
 
+    void ReserveArray(size_t count) {
+        if (type != Type::Array || count == 0) return;
+        if (!arr_val) {
+            arr_val = std::make_unique<ArrayStorage>();
+        }
+        arr_val->reserve(count);
+    }
+
+    void PushBack(JsonValue val) {
+        if (type != Type::Array) return;
+        if (!arr_val) {
+            arr_val = std::make_unique<ArrayStorage>();
+        }
+        arr_val->push_back(std::move(val));
+    }
+
+    const ArrayStorage& Array() const {
+        static const ArrayStorage kEmptyArray;
+        return arr_val ? *arr_val : kEmptyArray;
+    }
+
+    const ObjectEntriesStorage& ObjectEntries() const {
+        static const ObjectEntriesStorage kEmptyEntries;
+        return obj_val ? obj_val->entries : kEmptyEntries;
+    }
+
     void ReserveObject(size_t count) {
-        if (type != Type::Object) return;
-        obj_val.reserve(count);
-        obj_index.reserve(count);
+        if (type != Type::Object || count == 0) return;
+        if (!obj_val) {
+            obj_val = std::make_unique<ObjectStorage>();
+        }
+        obj_val->entries.reserve(count);
+        obj_val->index.reserve(count);
     }
 
     const JsonValue* Find(const std::string& key) const {
-        if (type != Type::Object) return nullptr;
-        auto it = obj_index.find(key);
-        if (it == obj_index.end() || it->second >= obj_val.size()) return nullptr;
-        return &obj_val[it->second].second;
+        if (type != Type::Object || !obj_val) return nullptr;
+        auto it = obj_val->index.find(key);
+        if (it == obj_val->index.end() || it->second >= obj_val->entries.size()) return nullptr;
+        return &obj_val->entries[it->second].second;
     }
 
     void Set(const std::string& key, JsonValue val) {
         if (type != Type::Object) return;
-        auto it = obj_index.find(key);
-        if (it != obj_index.end() && it->second < obj_val.size()) {
-            obj_val[it->second].second = std::move(val);
+        if (!obj_val) {
+            obj_val = std::make_unique<ObjectStorage>();
+        }
+        auto it = obj_val->index.find(key);
+        if (it != obj_val->index.end() && it->second < obj_val->entries.size()) {
+            obj_val->entries[it->second].second = std::move(val);
             return;
         }
-        size_t idx = obj_val.size();
-        obj_val.emplace_back(key, std::move(val));
-        obj_index.emplace(obj_val[idx].first, idx);
+        size_t idx = obj_val->entries.size();
+        obj_val->entries.emplace_back(key, std::move(val));
+        obj_val->index.emplace(obj_val->entries[idx].first, idx);
     }
 
     bool AsInt(int& out) const {
@@ -1020,6 +1063,7 @@ public:
     }
 
     bool Parse(JsonValue& out) {
+        node_count_ = 0;
         SkipWhitespace();
         if (!ParseValue(out, 0)) return false;
         SkipWhitespace();
@@ -1029,6 +1073,15 @@ public:
 private:
     const std::string& src_;
     size_t pos_;
+    size_t node_count_ = 0;
+
+    bool ConsumeNodeBudget() noexcept {
+        if (node_count_ >= kMaxJsonNodes) {
+            return false;
+        }
+        ++node_count_;
+        return true;
+    }
 
     void SkipWhitespace() {
         while (pos_ < src_.size()) {
@@ -1042,7 +1095,7 @@ private:
     }
 
     bool ParseValue(JsonValue& out, int depth) {
-        if (depth > kMaxJsonDepth) return false;
+        if (depth > kMaxJsonDepth || !ConsumeNodeBudget()) return false;
         SkipWhitespace();
         if (pos_ >= src_.size()) return false;
 
@@ -1225,7 +1278,7 @@ private:
         while (true) {
             JsonValue elem;
             if (!ParseValue(elem, depth)) return false;
-            out.arr_val.push_back(std::move(elem));
+            out.PushBack(std::move(elem));
             SkipWhitespace();
             if (pos_ >= src_.size()) return false;
             if (src_[pos_] == ',') {
@@ -1329,24 +1382,28 @@ void SerializeJsonValue(const JsonValue& v, std::string& out) {
         case JsonValue::Type::String:
             SerializeJsonString(v.str_val, out);
             break;
-        case JsonValue::Type::Array:
+        case JsonValue::Type::Array: {
+            const auto& arr = v.Array();
             out.push_back('[');
-            for (size_t i = 0; i < v.arr_val.size(); ++i) {
+            for (size_t i = 0; i < arr.size(); ++i) {
                 if (i > 0) out.push_back(',');
-                SerializeJsonValue(v.arr_val[i], out);
+                SerializeJsonValue(arr[i], out);
             }
             out.push_back(']');
             break;
-        case JsonValue::Type::Object:
+        }
+        case JsonValue::Type::Object: {
+            const auto& entries = v.ObjectEntries();
             out.push_back('{');
-            for (size_t i = 0; i < v.obj_val.size(); ++i) {
+            for (size_t i = 0; i < entries.size(); ++i) {
                 if (i > 0) out.push_back(',');
-                SerializeJsonString(v.obj_val[i].first, out);
+                SerializeJsonString(entries[i].first, out);
                 out.push_back(':');
-                SerializeJsonValue(v.obj_val[i].second, out);
+                SerializeJsonValue(entries[i].second, out);
             }
             out.push_back('}');
             break;
+        }
     }
 }
 
@@ -1461,8 +1518,9 @@ bool ParseGameCatalogBytes(
             if (ord->type != JsonValue::Type::Array) {
                 return false;
             }
-            raw_order.reserve(ord->arr_val.size());
-            for (const JsonValue& item : ord->arr_val) {
+            const auto& ord_arr = ord->Array();
+            raw_order.reserve(ord_arr.size());
+            for (const JsonValue& item : ord_arr) {
                 int id = 0;
                 bool ok_id = false;
                 if (item.type == JsonValue::Type::String) {
@@ -1490,7 +1548,7 @@ bool ParseGameCatalogBytes(
     }
 
     int64_t highest_game_id = 0;
-    for (const auto& kv : games->obj_val) {
+    for (const auto& kv : games->ObjectEntries()) {
         int id = 0;
         if (!ParseGameIdStrict(kv.first, id)) continue;
         if (kv.second.type != JsonValue::Type::Object) continue;
@@ -1537,7 +1595,7 @@ bool ParseGameCatalogBytes(
         }
 
         // Preserve any unknown fields for lossless round-trip on SaveGameCatalog
-        for (const auto& field : g.obj_val) {
+        for (const auto& field : g.ObjectEntries()) {
             if (!IsKnownGameField(field.first)) {
                 std::string raw_json;
                 SerializeJsonValue(field.second, raw_json);
@@ -2121,10 +2179,13 @@ bool SaveGameCatalogLocked(const std::wstring& json_path,
     GameCatalog effective_catalog = catalog;
     if (allow_rmw_merge) {
         GameCatalog baseline;
-        (void)TryGetCatalogBaseline(json_path, baseline);
+        const bool has_baseline = TryGetCatalogBaseline(json_path, baseline);
         GameCatalog disk_catalog;
         DWORD read_error = ERROR_SUCCESS;
         if (LoadGameCatalogUnlocked(json_path, disk_catalog, &read_error)) {
+            if (!has_baseline) {
+                return false;
+            }
             effective_catalog = MergeGameCatalog(disk_catalog, baseline, catalog);
         } else if (read_error != ERROR_SUCCESS &&
                    read_error != ERROR_FILE_NOT_FOUND &&
@@ -2139,9 +2200,9 @@ bool SaveGameCatalogLocked(const std::wstring& json_path,
 
     JsonValue cfg = JsonValue::MakeObject();
     JsonValue order_arr = JsonValue::MakeArray();
-    order_arr.arr_val.reserve(effective_catalog.order.size());
+    order_arr.ReserveArray(effective_catalog.order.size());
     for (int id : effective_catalog.order) {
-        order_arr.arr_val.push_back(JsonValue::MakeInt(id));
+        order_arr.PushBack(JsonValue::MakeInt(id));
     }
 
     cfg.Set("order", std::move(order_arr));
