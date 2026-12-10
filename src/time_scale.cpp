@@ -173,14 +173,73 @@ bool EqualsIgnoreCaseAscii(const char* a, const char* b) {
     return *a == '\0' && *b == '\0';
 }
 
+bool IsReadableModuleRange(const uint8_t* base, const void* ptr, size_t len) noexcept {
+    if (!base || !ptr || len == 0) {
+        return false;
+    }
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t max_addr = static_cast<uintptr_t>(~uintptr_t{0});
+    if (start < base_addr || len > max_addr - start) {
+        return false;
+    }
+    const uintptr_t end = start + len;
+
+    uintptr_t cur = start;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) {
+            return false;
+        }
+        if (mbi.AllocationBase != static_cast<const void*>(base) ||
+            mbi.State != MEM_COMMIT ||
+            (mbi.Protect & 0xFFu) == PAGE_NOACCESS ||
+            (mbi.Protect & PAGE_GUARD) != 0) {
+            return false;
+        }
+        const uintptr_t region_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const size_t region_size = mbi.RegionSize;
+        if (region_size == 0 || region_base > cur) {
+            return false;
+        }
+        const uintptr_t region_end =
+            (region_size > max_addr - region_base) ? max_addr : (region_base + region_size);
+        if (region_end <= cur) {
+            return false;
+        }
+        if (region_end >= end) {
+            return true;
+        }
+        cur = region_end;
+    }
+    return true;
+}
+
 bool IsSafeCStringInImage(const uint8_t* base, DWORD image_size, DWORD rva, size_t max_len = 256) {
     if (!base || rva >= image_size) {
         return false;
     }
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t max_addr = static_cast<uintptr_t>(~uintptr_t{0});
+    if (static_cast<uintptr_t>(rva) > max_addr - base_addr) {
+        return false;
+    }
     const size_t avail = static_cast<size_t>(image_size - rva);
-    const size_t limit = (avail < max_len) ? avail : max_len;
-    const char* s = reinterpret_cast<const char*>(base + rva);
-    return std::memchr(s, '\0', limit) != nullptr;
+    size_t remaining = (avail < max_len) ? avail : max_len;
+    const uint8_t* cur = base + rva;
+    while (remaining > 0) {
+        const size_t page_rem = 4096u - static_cast<size_t>(reinterpret_cast<uintptr_t>(cur) & 4095u);
+        const size_t chunk = (remaining < page_rem) ? remaining : page_rem;
+        if (!IsReadableModuleRange(base, cur, chunk)) {
+            return false;
+        }
+        if (std::memchr(cur, '\0', chunk) != nullptr) {
+            return true;
+        }
+        cur += chunk;
+        remaining -= chunk;
+    }
+    return false;
 }
 
 bool IsExecutableProtect(DWORD protect) {
@@ -841,7 +900,9 @@ void InitializeBaselinesLocked() {
 }
 
 bool InstallIatHooksLocked(HMODULE mod, DeferredModuleList& deferred_frees) {
-    if (!mod) return false;
+    if (!mod || (reinterpret_cast<uintptr_t>(mod) & 3u) != 0) {
+        return false;
+    }
 
     // Pin target module reference during PE header validation and IAT patching so it
     // cannot be unloaded concurrently; release after unlocking g_writer_lock.
@@ -864,12 +925,18 @@ bool InstallIatHooksLocked(HMODULE mod, DeferredModuleList& deferred_frees) {
 
     auto* base = reinterpret_cast<uint8_t*>(mod);
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (!IsReadableModuleRange(base, dos, sizeof(IMAGE_DOS_HEADER))) {
+        return false;
+    }
     if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
         static_cast<uint32_t>(dos->e_lfanew) > 0x100000u) {
         return false;
     }
 
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(base + static_cast<size_t>(dos->e_lfanew));
+    if (!IsReadableModuleRange(base, nt, sizeof(IMAGE_NT_HEADERS32))) {
+        return false;
+    }
     if (nt->Signature != IMAGE_NT_SIGNATURE ||
         nt->FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER32) ||
         nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
@@ -890,6 +957,9 @@ bool InstallIatHooksLocked(HMODULE mod, DeferredModuleList& deferred_frees) {
     if (imp_dir.VirtualAddress == 0 || imp_dir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR) ||
         imp_dir.VirtualAddress >= image_size ||
         imp_dir.Size > image_size - imp_dir.VirtualAddress) {
+        return false;
+    }
+    if (!IsReadableModuleRange(base, base + imp_dir.VirtualAddress, imp_dir.Size)) {
         return false;
     }
 
@@ -916,6 +986,9 @@ bool InstallIatHooksLocked(HMODULE mod, DeferredModuleList& deferred_frees) {
     int core_clocks_patched = 0;
 
     for (size_t di = 0; di < max_descs; ++di) {
+        if (!IsReadableModuleRange(base, &desc[di], sizeof(IMAGE_IMPORT_DESCRIPTOR))) {
+            break;
+        }
         const auto& d = desc[di];
         if (d.Name == 0 && d.FirstThunk == 0 && d.OriginalFirstThunk == 0) {
             break;
@@ -949,6 +1022,9 @@ bool InstallIatHooksLocked(HMODULE mod, DeferredModuleList& deferred_frees) {
 
             auto* orig_thunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + static_cast<size_t>(orig_rva));
             auto* iat_thunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + static_cast<size_t>(iat_rva));
+            if (!IsReadableModuleRange(base, orig_thunk, sizeof(IMAGE_THUNK_DATA))) {
+                break;
+            }
             if (orig_thunk->u1.AddressOfData == 0) {
                 break;
             }
@@ -969,6 +1045,9 @@ bool InstallIatHooksLocked(HMODULE mod, DeferredModuleList& deferred_frees) {
             const char* fn_name = reinterpret_cast<const char*>(ibn->Name);
 
             void** slot = reinterpret_cast<void**>(&iat_thunk->u1.Function);
+            if (!IsReadableModuleRange(base, slot, sizeof(void*))) {
+                break;
+            }
             void* orig_ptr = *slot;
             std::atomic<void*>* orig_storage = nullptr;
             void* target_hook = nullptr;
