@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <cwchar>
 #include <iomanip>
 #include <limits>
@@ -195,6 +197,7 @@ DWORD g_com_reg_thread_id = 0;
 FILETIME g_com_reg_thread_create_time = {};
 bool g_com_reg_has_create_time = false;
 int g_active_sessions = 0;
+int g_pending_shutdowns = 0;
 int g_flash_launcher_lock_refs = 0;
 std::array<bool, 4> g_created_hkcu_keys = { false, false, false, false };
 FlashStatus g_status;
@@ -399,7 +402,29 @@ bool IsExistingRegularFile(const std::wstring& path) noexcept {
         return false;
     }
     const DWORD attrs = GetFileAttributesW(path.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    return attrs != INVALID_FILE_ATTRIBUTES &&
+           (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+}
+
+bool IsExistingNonReparseDirectory(const std::wstring& dir_path) noexcept {
+    if (dir_path.empty()) {
+        return false;
+    }
+    const DWORD attrs = GetFileAttributesW(dir_path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES &&
+           (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+           (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+}
+
+bool IsRegularNonReparseFileHandle(HANDLE h) noexcept {
+    if (h == INVALID_HANDLE_VALUE || h == nullptr) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info = {};
+    if (!GetFileInformationByHandle(h, &info)) {
+        return false;
+    }
+    return (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0;
 }
 
 std::wstring TrimTrailingSlashes(std::wstring path) {
@@ -532,26 +557,42 @@ bool EnsureLauncherSessionLock(const std::wstring& hint_path = L"") noexcept {
             return false;
         }
         const std::wstring lock_path = TrimTrailingSlashes(session_root) + L"\\.launcher.lock";
-        ScopedSrwLock guard(g_launcher_lock_srw);
-        if (g_launcher_session_lock_file != INVALID_HANDLE_VALUE) {
-            ++g_launcher_lock_refcount;
-            return true;
-        }
-        // L-07: Shared write-holder mode allows multiple windows/processes in the same
-        // cold session to hold .launcher.lock concurrently while exclusive probes
-        // (dwShareMode = 0) still observe ERROR_SHARING_VIOLATION until all holders exit.
-        HANDLE h = CreateFileW(
-            lock_path.c_str(),
-            GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr,
-            OPEN_ALWAYS,
-            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY,
-            nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            g_launcher_session_lock_file = h;
-            g_launcher_lock_refcount = 1;
-            return true;
+        constexpr int kMaxSharingRetries = 6;
+        constexpr DWORD kBaseRetryDelayMs = 15;
+        for (int attempt = 0; attempt <= kMaxSharingRetries; ++attempt) {
+            DWORD last_err = ERROR_SUCCESS;
+            {
+                ScopedSrwLock guard(g_launcher_lock_srw);
+                if (g_launcher_session_lock_file != INVALID_HANDLE_VALUE) {
+                    ++g_launcher_lock_refcount;
+                    return true;
+                }
+                // L-07 + T-L15 + T-M15: Shared write-holder mode allows multiple windows/processes
+                // in the same cold session to hold .launcher.lock concurrently while exclusive probes
+                // (dwShareMode = 0) still observe ERROR_SHARING_VIOLATION until all holders exit.
+                HANDLE h = CreateFileW(
+                    lock_path.c_str(),
+                    GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr,
+                    OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_OPEN_REPARSE_POINT,
+                    nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    if (!IsRegularNonReparseFileHandle(h)) {
+                        CloseHandle(h);
+                        return false;
+                    }
+                    g_launcher_session_lock_file = h;
+                    g_launcher_lock_refcount = 1;
+                    return true;
+                }
+                last_err = GetLastError();
+            }
+            if (last_err != ERROR_SHARING_VIOLATION || attempt == kMaxSharingRetries) {
+                break;
+            }
+            Sleep(kBaseRetryDelayMs * static_cast<DWORD>(attempt + 1));
         }
     } catch (...) {
         // Best-effort session marker; never fail initialization.
@@ -927,8 +968,12 @@ bool AcquireSharedSessionLock(HANDLE& lock_file, const wchar_t* lock_filename) {
     std::wstring lock_path = dir + L"\\" + lock_filename;
     HANDLE h = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
+        if (!IsRegularNonReparseFileHandle(h)) {
+            CloseHandle(h);
+            return false;
+        }
         constexpr int kMaxLockRetries = 40;
         constexpr DWORD kRetryDelayMs = 10;
         for (int attempt = 0; attempt <= kMaxLockRetries; ++attempt) {
@@ -1079,33 +1124,249 @@ void CleanupSessionIeFeatureValue(const wchar_t* subkey, const wchar_t* exe_name
 }
 
 bool IsPe32Ocx(const std::wstring& path) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    IMAGE_DOS_HEADER dos = {};
-    DWORD read = 0;
-    bool ok = false;
-    if (ReadFile(h, &dos, sizeof(dos), &read, nullptr) && read == sizeof(dos) &&
-        dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0 && dos.e_lfanew < 0x100000) {
+    HANDLE h = CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    struct ScopedHandleClose {
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        ~ScopedHandleClose() noexcept {
+            if (handle != INVALID_HANDLE_VALUE) {
+                CloseHandle(handle);
+            }
+        }
+    } handle_guard{ h };
+
+    BY_HANDLE_FILE_INFORMATION file_info = {};
+    if (!GetFileInformationByHandle(h, &file_info) ||
+        (file_info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        return false;
+    }
+    const std::uint64_t file_size =
+        (static_cast<std::uint64_t>(file_info.nFileSizeHigh) << 32) |
+        static_cast<std::uint64_t>(file_info.nFileSizeLow);
+    if (file_size < sizeof(IMAGE_DOS_HEADER)) {
+        return false;
+    }
+
+    auto read_at = [&](std::uint64_t offset, void* buf, DWORD size) -> bool {
+        if (size == 0) {
+            return true;
+        }
+        if (offset > file_size || static_cast<std::uint64_t>(size) > file_size - offset) {
+            return false;
+        }
         LARGE_INTEGER pos = {};
-        pos.QuadPart = dos.e_lfanew;
-        if (SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) {
-            DWORD sig = 0;
-            IMAGE_FILE_HEADER fh = {};
-            WORD opt_magic = 0;
-            if (ReadFile(h, &sig, sizeof(sig), &read, nullptr) && read == sizeof(sig) &&
-                sig == IMAGE_NT_SIGNATURE &&
-                ReadFile(h, &fh, sizeof(fh), &read, nullptr) && read == sizeof(fh) &&
-                fh.SizeOfOptionalHeader >= sizeof(WORD) &&
-                ReadFile(h, &opt_magic, sizeof(opt_magic), &read, nullptr) && read == sizeof(opt_magic)) {
-                ok = (fh.Machine == IMAGE_FILE_MACHINE_I386) &&
-                     ((fh.Characteristics & IMAGE_FILE_DLL) != 0) &&
-                     (opt_magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC);
+        pos.QuadPart = static_cast<LONGLONG>(offset);
+        if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) {
+            return false;
+        }
+        DWORD got = 0;
+        return ReadFile(h, buf, size, &got, nullptr) != FALSE && got == size;
+    };
+
+    IMAGE_DOS_HEADER dos = {};
+    if (!read_at(0, &dos, sizeof(dos)) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE ||
+        dos.e_lfanew <= 0 ||
+        dos.e_lfanew >= 0x100000) {
+        return false;
+    }
+
+    const std::uint64_t nt_offset = static_cast<std::uint64_t>(dos.e_lfanew);
+    DWORD sig = 0;
+    IMAGE_FILE_HEADER fh = {};
+    if (!read_at(nt_offset, &sig, sizeof(sig)) ||
+        sig != IMAGE_NT_SIGNATURE ||
+        !read_at(nt_offset + sizeof(sig), &fh, sizeof(fh))) {
+        return false;
+    }
+
+    constexpr size_t kMinOptHdrForExport =
+        offsetof(IMAGE_OPTIONAL_HEADER32, DataDirectory) + sizeof(IMAGE_DATA_DIRECTORY);
+    if (fh.Machine != IMAGE_FILE_MACHINE_I386 ||
+        (fh.Characteristics & IMAGE_FILE_DLL) == 0 ||
+        fh.SizeOfOptionalHeader < kMinOptHdrForExport ||
+        fh.NumberOfSections == 0 ||
+        fh.NumberOfSections > 96) {
+        return false;
+    }
+
+    IMAGE_OPTIONAL_HEADER32 opt = {};
+    const DWORD opt_read_size = static_cast<DWORD>(
+        std::min<size_t>(fh.SizeOfOptionalHeader, sizeof(IMAGE_OPTIONAL_HEADER32)));
+    if (!read_at(nt_offset + sizeof(sig) + sizeof(fh), &opt, opt_read_size) ||
+        opt.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC ||
+        opt.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT) {
+        return false;
+    }
+
+    const DWORD export_rva = opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    const DWORD export_size = opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
+    if (export_rva == 0 || export_size < sizeof(IMAGE_EXPORT_DIRECTORY)) {
+        return false;
+    }
+
+    const std::uint64_t sections_offset =
+        nt_offset + sizeof(sig) + sizeof(fh) + static_cast<std::uint64_t>(fh.SizeOfOptionalHeader);
+    std::vector<IMAGE_SECTION_HEADER> sections(fh.NumberOfSections);
+    if (!read_at(sections_offset,
+                 sections.data(),
+                 static_cast<DWORD>(sections.size() * sizeof(IMAGE_SECTION_HEADER)))) {
+        return false;
+    }
+
+    auto rva_to_offset = [&](DWORD rva, std::uint64_t* out_offset, std::uint64_t* out_avail = nullptr) -> bool {
+        for (const auto& sec : sections) {
+            const std::uint64_t va = sec.VirtualAddress;
+            const std::uint64_t raw_size = sec.SizeOfRawData;
+            const std::uint64_t span = std::max<std::uint64_t>(sec.Misc.VirtualSize, raw_size);
+            if (static_cast<std::uint64_t>(rva) >= va && static_cast<std::uint64_t>(rva) < va + span) {
+                const std::uint64_t delta = static_cast<std::uint64_t>(rva) - va;
+                if (delta >= raw_size) {
+                    return false;
+                }
+                const std::uint64_t file_off = static_cast<std::uint64_t>(sec.PointerToRawData) + delta;
+                if (file_off >= file_size) {
+                    return false;
+                }
+                *out_offset = file_off;
+                if (out_avail) {
+                    *out_avail = std::min<std::uint64_t>(raw_size - delta, file_size - file_off);
+                }
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::uint64_t export_off = 0;
+    if (!rva_to_offset(export_rva, &export_off)) {
+        return false;
+    }
+    IMAGE_EXPORT_DIRECTORY exp_dir = {};
+    if (!read_at(export_off, &exp_dir, sizeof(exp_dir))) {
+        return false;
+    }
+
+    constexpr DWORD kMaxExportNames = 65536;
+    if (exp_dir.NumberOfNames == 0 ||
+        exp_dir.NumberOfNames > kMaxExportNames ||
+        exp_dir.NumberOfFunctions == 0 ||
+        exp_dir.AddressOfNames == 0 ||
+        exp_dir.AddressOfNameOrdinals == 0 ||
+        exp_dir.AddressOfFunctions == 0) {
+        return false;
+    }
+
+    std::uint64_t names_off = 0;
+    std::uint64_t names_avail = 0;
+    std::uint64_t ordinals_off = 0;
+    std::uint64_t ordinals_avail = 0;
+    std::uint64_t funcs_off = 0;
+    std::uint64_t funcs_avail = 0;
+    if (!rva_to_offset(exp_dir.AddressOfNames, &names_off, &names_avail) ||
+        !rva_to_offset(exp_dir.AddressOfNameOrdinals, &ordinals_off, &ordinals_avail) ||
+        !rva_to_offset(exp_dir.AddressOfFunctions, &funcs_off, &funcs_avail)) {
+        return false;
+    }
+
+    const std::uint64_t names_bytes = static_cast<std::uint64_t>(exp_dir.NumberOfNames) * sizeof(DWORD);
+    const std::uint64_t ordinals_bytes = static_cast<std::uint64_t>(exp_dir.NumberOfNames) * sizeof(WORD);
+    const std::uint64_t funcs_bytes = static_cast<std::uint64_t>(exp_dir.NumberOfFunctions) * sizeof(DWORD);
+    if (names_bytes > names_avail || ordinals_bytes > ordinals_avail || funcs_bytes > funcs_avail) {
+        return false;
+    }
+
+    std::vector<DWORD> name_rvas(exp_dir.NumberOfNames);
+    if (!read_at(names_off, name_rvas.data(), static_cast<DWORD>(names_bytes))) {
+        return false;
+    }
+
+    constexpr char kTargetExport[] = "DllGetClassObject";
+    constexpr size_t kTargetExportLen = sizeof(kTargetExport) - 1;
+
+    auto read_export_name = [&](DWORD name_rva, char (&buf)[32], DWORD& out_read_len) -> bool {
+        std::uint64_t str_off = 0;
+        std::uint64_t str_avail = 0;
+        if (!rva_to_offset(name_rva, &str_off, &str_avail) || str_avail == 0) {
+            return false;
+        }
+        out_read_len = static_cast<DWORD>(std::min<std::uint64_t>(str_avail, sizeof(buf) - 1));
+        if (!read_at(str_off, buf, out_read_len)) {
+            return false;
+        }
+        buf[out_read_len] = '\0';
+        return true;
+    };
+
+    auto verify_export_slot = [&](DWORD name_index) -> bool {
+        WORD ordinal = 0;
+        if (!read_at(ordinals_off + static_cast<std::uint64_t>(name_index) * sizeof(WORD),
+                     &ordinal,
+                     sizeof(ordinal)) ||
+            ordinal >= exp_dir.NumberOfFunctions) {
+            return false;
+        }
+        DWORD func_rva = 0;
+        if (!read_at(funcs_off + static_cast<std::uint64_t>(ordinal) * sizeof(DWORD),
+                     &func_rva,
+                     sizeof(func_rva))) {
+            return false;
+        }
+        return func_rva != 0;
+    };
+
+    // Binary search sorted export name table first (O(log N) I/O).
+    DWORD lo = 0;
+    DWORD hi = exp_dir.NumberOfNames;
+    while (lo < hi) {
+        const DWORD mid = lo + (hi - lo) / 2;
+        char name_buf[32] = {};
+        DWORD read_len = 0;
+        if (!read_export_name(name_rvas[mid], name_buf, read_len)) {
+            break;
+        }
+        const int cmp = std::strcmp(name_buf, kTargetExport);
+        if (cmp == 0) {
+            if (read_len > kTargetExportLen &&
+                std::memcmp(name_buf, kTargetExport, kTargetExportLen + 1) == 0 &&
+                verify_export_slot(mid)) {
+                return true;
+            }
+            break;
+        }
+        if (cmp < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    // Fallback linear scan for small/unsorted export tables.
+    if (exp_dir.NumberOfNames <= 1024) {
+        for (DWORD i = 0; i < exp_dir.NumberOfNames; ++i) {
+            char name_buf[32] = {};
+            DWORD read_len = 0;
+            if (!read_export_name(name_rvas[i], name_buf, read_len)) {
+                continue;
+            }
+            if (read_len > kTargetExportLen &&
+                std::memcmp(name_buf, kTargetExport, kTargetExportLen + 1) == 0 &&
+                verify_export_slot(i)) {
+                return true;
             }
         }
     }
-    CloseHandle(h);
-    return ok;
+
+    return false;
 }
 
 bool EndsWithOcxIgnoreCase(const wchar_t* name) {
@@ -1165,6 +1426,19 @@ struct ScopedFindHandle {
 };
 
 std::wstring FindFlashOcxInDir(const std::wstring& flash_dir) {
+    const std::wstring trimmed_flash_dir = TrimTrailingSlashes(flash_dir);
+    if (!IsExistingNonReparseDirectory(trimmed_flash_dir)) {
+        return L"";
+    }
+    const size_t parent_sep = trimmed_flash_dir.find_last_of(L"\\/");
+    if (parent_sep != std::wstring::npos && parent_sep > 0) {
+        const std::wstring parent_dir = trimmed_flash_dir.substr(0, parent_sep);
+        if (!(parent_dir.size() == 2 && parent_dir[1] == L':') &&
+            !IsExistingNonReparseDirectory(parent_dir)) {
+            return L"";
+        }
+    }
+
     struct Flash32Candidate {
         std::wstring full_path;
         std::wstring file_name;
@@ -1177,12 +1451,12 @@ std::wstring FindFlashOcxInDir(const std::wstring& flash_dir) {
     std::vector<std::wstring> other_candidates;
 
     WIN32_FIND_DATAW fd = {};
-    if (ScopedFindHandle find_guard(FindFirstFileW((flash_dir + L"\\*.ocx").c_str(), &fd));
+    if (ScopedFindHandle find_guard(FindFirstFileW((trimmed_flash_dir + L"\\*.ocx").c_str(), &fd));
         find_guard.handle != INVALID_HANDLE_VALUE) {
         do {
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+            if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) continue;
             if (!EndsWithOcxIgnoreCase(fd.cFileName)) continue;
-            std::wstring full = flash_dir + L"\\" + fd.cFileName;
+            std::wstring full = trimmed_flash_dir + L"\\" + fd.cFileName;
             if (!IsPe32Ocx(full)) continue; // Skip 64-bit Flash64_*.ocx or non-PE32 DLL files.
             if (_wcsnicmp(fd.cFileName, L"Flash32_", 8) == 0) {
                 Flash32Candidate cand;
@@ -1309,7 +1583,13 @@ std::wstring FindOtherLiveColdSessionOcx(const std::wstring& self_session_root) 
                     continue;
                 }
             }
-            std::wstring cand_ocx = FindFlashOcxInDir(cand_root + L"\\data\\flash");
+            const std::wstring cand_data_dir = cand_root + L"\\data";
+            const std::wstring cand_flash_dir = cand_data_dir + L"\\flash";
+            if (!IsExistingNonReparseDirectory(cand_data_dir) ||
+                !IsExistingNonReparseDirectory(cand_flash_dir)) {
+                continue;
+            }
+            std::wstring cand_ocx = FindFlashOcxInDir(cand_flash_dir);
             if (cand_ocx.empty()) {
                 continue;
             }
@@ -1837,6 +2117,62 @@ private:
     bool active_ = true;
 };
 
+bool DrainPendingFlashShutdowns() noexcept {
+    thread_local bool s_draining = false;
+    if (s_draining) {
+        return false;
+    }
+    struct ScopedDrainFlag {
+        bool& flag;
+        explicit ScopedDrainFlag(bool& f) noexcept : flag(f) { flag = true; }
+        ~ScopedDrainFlag() noexcept { flag = false; }
+    } drain_guard(s_draining);
+
+    const DWORD tid = GetCurrentThreadId();
+    bool drained_any = false;
+    for (;;) {
+        bool should_shutdown = false;
+        {
+            ScopedSrwLock lock(g_lock);
+            if (g_pending_shutdowns <= 0 || (g_state_busy && g_state_busy_tid == tid)) {
+                break;
+            }
+            --g_pending_shutdowns;
+            should_shutdown = true;
+        }
+        if (!should_shutdown) {
+            break;
+        }
+        drained_any = true;
+        try {
+            clean4399::ShutdownPrivateFlash();
+        } catch (...) {
+            // Keep drain strictly noexcept.
+        }
+    }
+    return drained_any;
+}
+
+class ScopedPendingShutdownDrainer {
+public:
+    ScopedPendingShutdownDrainer() noexcept = default;
+    ~ScopedPendingShutdownDrainer() noexcept {
+        DrainNow();
+    }
+    bool DrainNow() noexcept {
+        if (!active_) {
+            return false;
+        }
+        active_ = false;
+        return DrainPendingFlashShutdowns();
+    }
+    ScopedPendingShutdownDrainer(const ScopedPendingShutdownDrainer&) = delete;
+    ScopedPendingShutdownDrainer& operator=(const ScopedPendingShutdownDrainer&) = delete;
+
+private:
+    bool active_ = true;
+};
+
 bool HasIdlePendingFlashCleanupLocked() noexcept {
     if (g_active_sessions != 0) {
         return false;
@@ -1896,6 +2232,7 @@ void RetryPendingFlashCleanupOutsideLock(DWORD tid, bool revoked_retired_com) no
     }
 
     if (acquired_busy) {
+        ScopedPendingShutdownDrainer pending_shutdown_drainer;
         ScopedBusyReset busy_reset(g_lock, g_state_cv, g_state_busy, g_state_busy_tid);
         ScopedFlashStateRestore state_restore(
             pending_ocx_mod, pending_ocx_path, pending_lock_file, pending_created_keys, pending_retired,
@@ -1947,7 +2284,9 @@ bool InitPrivateFlash(FlashStatus& out_status) {
     std::wstring init_status_text = L"正在初始化私有 Flash...";
     bool need_prior_cleanup = false;
     bool reuse_active_session = false;
+    bool cross_thread_active_conflict = false;
     bool reuse_acquired_launcher_lock = false;
+    int stale_launcher_lock_refs = 0;
 
     {
         ScopedSrwLock lock(g_lock);
@@ -1964,14 +2303,37 @@ bool InitPrivateFlash(FlashStatus& out_status) {
             tid, has_current_thread_create_time, current_thread_create_time, retired_com_to_revoke.Regs());
 
         if (g_active_sessions > 0 && g_status.private_ocx_active) {
-            out_status = g_status;
-            ++g_active_sessions;
-            if (TryAddRefLauncherSessionLock()) {
-                ++g_flash_launcher_lock_refs;
-                reuse_acquired_launcher_lock = true;
+            const bool com_reg_thread_alive =
+                g_com_reg_thread_id != 0 &&
+                IsThreadStillAlive(
+                    g_com_reg_thread_id, g_com_reg_has_create_time, g_com_reg_thread_create_time);
+            const bool same_sta_thread =
+                com_reg_thread_alive &&
+                (tid == g_com_reg_thread_id) &&
+                !(g_com_reg_has_create_time && has_current_thread_create_time &&
+                  !FileTimeEquals(g_com_reg_thread_create_time, current_thread_create_time));
+            if (same_sta_thread) {
+                out_status = g_status;
+                ++g_active_sessions;
+                if (TryAddRefLauncherSessionLock()) {
+                    ++g_flash_launcher_lock_refs;
+                    reuse_acquired_launcher_lock = true;
+                }
+                reuse_active_session = true;
+            } else if (com_reg_thread_alive) {
+                // T-H04: Another live STA thread owns the active COM class registration;
+                // refuse direct cross-STA reuse without clobbering the owning thread's session.
+                out_status = g_status;
+                out_status.private_ocx_active = false;
+                out_status.status_text =
+                    L"私有 Flash 已在其他 STA 线程激活，当前线程不支持跨 STA 复用";
+                cross_thread_active_conflict = true;
             }
-            reuse_active_session = true;
-        } else {
+            // If !com_reg_thread_alive, the original STA registration thread has exited;
+            // fall through to re-initialize COM class registration on the current STA thread.
+        }
+
+        if (!reuse_active_session && !cross_thread_active_conflict) {
             const bool has_prior_state = HasPriorFlashStateLocked();
             if (has_prior_state && (g_class_registered || g_proxy_registered)) {
                 retired_com_to_revoke.Regs().reserve(retired_com_to_revoke.Regs().size() + 1);
@@ -1992,6 +2354,11 @@ bool InitPrivateFlash(FlashStatus& out_status) {
                 g_created_hkcu_keys.fill(false);
                 prior_retired.swap(g_retired_modules);
             }
+            g_active_sessions = 0;
+            if (g_flash_launcher_lock_refs > 0) {
+                stale_launcher_lock_refs = g_flash_launcher_lock_refs;
+                g_flash_launcher_lock_refs = 0;
+            }
             g_status.private_ocx_active = false;
             g_status.status_text = std::move(init_status_text);
             existing_mod = g_ocx_module;
@@ -1999,6 +2366,14 @@ bool InitPrivateFlash(FlashStatus& out_status) {
             existing_mod_path = std::move(g_ocx_module_path);
             g_ocx_module_path.clear();
         }
+    }
+
+    if (cross_thread_active_conflict) {
+        if (retired_com_to_revoke.RevokeNow()) {
+            CoFreeUnusedLibraries();
+            RetryPendingFlashCleanupOutsideLock(tid, /*revoked_retired_com=*/true);
+        }
+        return false;
     }
 
     if (reuse_active_session) {
@@ -2022,6 +2397,10 @@ bool InitPrivateFlash(FlashStatus& out_status) {
         return true;
     }
 
+    ScopedLauncherSessionLockGuard stale_launcher_lock_releaser(stale_launcher_lock_refs);
+    stale_launcher_lock_releaser.ReleaseNow();
+
+    ScopedPendingShutdownDrainer pending_shutdown_drainer;
     ScopedBusyReset busy_reset(g_lock, g_state_cv, g_state_busy, g_state_busy_tid);
     ScopedFlashStateRestore state_restore(
         existing_mod, existing_mod_path, session_lock_file, created_keys, prior_retired);
@@ -2175,6 +2554,18 @@ bool InitPrivateFlash(FlashStatus& out_status) {
                     hkcu_reg_ok = true;
                 } else {
                     OutputDebugStringW(L"[Clean4399] RegisterSessionHkcuFlash: failed to write one or more core HKCU Flash subkeys\n");
+                    // T-M14: Roll back within the same CrossProcessRegLock critical section.
+                    if (ReleaseAndCheckIfLastProcess(session_lock_file)) {
+                        for (size_t i = 0; i < 4; ++i) {
+                            if (created_keys[i] &&
+                                HasClean4399TempMarker(HKEY_CURRENT_USER, kHkcuSessionKeys[i], kFlashRegWow64Flag)) {
+                                DeleteRegTreeWow64(HKEY_CURRENT_USER, kHkcuSessionKeys[i], kFlashRegWow64Flag);
+                            }
+                            created_keys[i] = false;
+                        }
+                    } else {
+                        created_keys.fill(false);
+                    }
                 }
             } else {
                 OutputDebugStringW(L"[Clean4399] AcquireSharedSessionLock(flash_hkcu.lock) failed\n");
@@ -2185,7 +2576,6 @@ bool InitPrivateFlash(FlashStatus& out_status) {
     }
     if (!hkcu_reg_ok) {
         factory.Reset();
-        UnregisterSessionHkcuFlash(session_lock_file, created_keys, ocx_path);
         new_mod_guard.ReleaseNow();
         mod = nullptr;
         out_status.private_ocx_active = false;
@@ -2296,6 +2686,11 @@ bool InitPrivateFlash(FlashStatus& out_status) {
         state_restore.Dismiss();
         busy_reset.ReleaseNowLocked();
     }
+    if (pending_shutdown_drainer.DrainNow()) {
+        ScopedSrwSharedLock lock(g_lock);
+        out_status = g_status;
+        return out_status.private_ocx_active;
+    }
     return true;
 }
 
@@ -2320,6 +2715,7 @@ void ShutdownPrivateFlash() {
         ScopedSrwLock lock(g_lock);
         while (g_state_busy) {
             if (g_state_busy_tid == tid) {
+                ++g_pending_shutdowns;
                 return;
             }
             SleepConditionVariableSRW(&g_state_cv, &g_lock, INFINITE, 0);
@@ -2392,6 +2788,7 @@ void ShutdownPrivateFlash() {
         return;
     }
 
+    ScopedPendingShutdownDrainer pending_shutdown_drainer;
     ScopedBusyReset busy_reset(g_lock, g_state_cv, g_state_busy, g_state_busy_tid);
     ScopedFlashStateRestore state_restore(
         ocx_mod, ocx_mod_path, lock_file, created_keys, retired_mods);
