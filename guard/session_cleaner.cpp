@@ -809,12 +809,44 @@ void DeleteSessionDirSafe(const std::wstring& session_dir, int& cleaned_files_co
             break;
         }
 
+        std::wstring raw_temp = GetBaseTempDir();
+        std::wstring norm_temp;
+        if (raw_temp.empty() || !NormalizeCanonicalPath(raw_temp, norm_temp)) {
+            break;
+        }
+
+        std::wstring temp_final;
+        bool temp_security_rejected = false;
+        DWORD temp_open_err = ERROR_SUCCESS;
+        Clean4399::ScopedKernelHandle hTemp(
+            OpenVerifiedDirectoryNoReparse(
+                norm_temp, L"", &temp_final, &temp_security_rejected, &temp_open_err));
+        if (hTemp.Get() == INVALID_HANDLE_VALUE) {
+            if (temp_security_rejected ||
+                temp_open_err == ERROR_FILE_NOT_FOUND ||
+                temp_open_err == ERROR_PATH_NOT_FOUND) {
+                break;
+            }
+            if (attempt + 1 < max_retries) {
+                Sleep(kRetryIntervalMs);
+            }
+            continue;
+        }
+
+        std::wstring temp_final_prefix = temp_final;
+        if (!temp_final_prefix.empty() && temp_final_prefix.back() != L'\\') {
+            temp_final_prefix.push_back(L'\\');
+        }
+        if (temp_final_prefix.empty()) {
+            break;
+        }
+
         std::wstring root_final;
         bool security_rejected = false;
         DWORD open_err = ERROR_SUCCESS;
         Clean4399::ScopedKernelHandle hRoot(
             OpenVerifiedDirectoryNoReparse(
-                target_dir, L"", &root_final, &security_rejected, &open_err));
+                target_dir, temp_final_prefix, &root_final, &security_rejected, &open_err));
         if (hRoot.Get() == INVALID_HANDLE_VALUE) {
             if (security_rejected ||
                 open_err == ERROR_FILE_NOT_FOUND ||
@@ -825,6 +857,20 @@ void DeleteSessionDirSafe(const std::wstring& session_dir, int& cleaned_files_co
                 Sleep(kRetryIntervalMs);
             }
             continue;
+        }
+
+        if (root_final.size() <= temp_final_prefix.size()) {
+            break;
+        }
+        const std::wstring rel_leaf = root_final.substr(temp_final_prefix.size());
+        const size_t prefix_len = wcslen(kSessionDirPrefix);
+        if (rel_leaf.find_first_of(L"\\/") != std::wstring::npos ||
+            rel_leaf.size() <= prefix_len ||
+            CompareStringOrdinal(
+                rel_leaf.c_str(), static_cast<int>(prefix_len),
+                kSessionDirPrefix, static_cast<int>(prefix_len),
+                TRUE) != CSTR_EQUAL) {
+            break;
         }
 
         std::wstring root_final_prefix = root_final;
@@ -918,6 +964,9 @@ bool PrepareSessionTempDir(SessionContext& ctx) {
     // SweepStaleSessionTempDirs so a newly created active directory cannot be
     // swept during the gap before .session.lock is opened.
     ScopedMutexLock sweep_lock(kOrphanSweepMutexName, 3000);
+    if (!sweep_lock.locked) {
+        return false;
+    }
 
     const DWORD pid = GetCurrentProcessId();
     const ULONGLONG tick = GetTickCount64();
