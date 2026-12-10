@@ -1254,6 +1254,75 @@ bool ValidateJsonStructure(const std::string& raw) {
     return validator.ValidateCatalogRoot();
 }
 
+// Verifies that an existing target path (if present) is a regular disk file
+// inside the anchored parent directory and not a directory or reparse point.
+bool VerifyExistingPkgTargetSafe(const std::wstring& ext_path, const std::wstring& parent_final) {
+    ScopedHandle target(CreateFileW(
+        ext_path.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr));
+    if (!target.Valid()) {
+        const DWORD err = GetLastError();
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+    }
+    if (GetFileType(target.h) != FILE_TYPE_DISK) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION bhfi = {};
+    std::wstring target_final;
+    if (!GetFileInformationByHandle(target.h, &bhfi) ||
+        (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        !GetFinalPathForHandle(target.h, target_final) ||
+        !IsPathInsideDirectory(parent_final, target_final)) {
+        return false;
+    }
+    return true;
+}
+
+// Clears FILE_ATTRIBUTE_READONLY via handle on an existing regular non-reparse
+// file located strictly inside parent_final.
+bool ClearReadOnlyOnRegularTargetInDir(const std::wstring& ext_path, const std::wstring& parent_final) {
+    ScopedHandle target(CreateFileW(
+        ext_path.c_str(),
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr));
+    if (!target.Valid()) {
+        return false;
+    }
+    if (GetFileType(target.h) != FILE_TYPE_DISK) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION bhfi = {};
+    std::wstring target_final;
+    if (!GetFileInformationByHandle(target.h, &bhfi) ||
+        (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        !GetFinalPathForHandle(target.h, target_final) ||
+        !IsPathInsideDirectory(parent_final, target_final)) {
+        return false;
+    }
+    if ((bhfi.dwFileAttributes & FILE_ATTRIBUTE_READONLY) == 0) {
+        return false;
+    }
+    FILE_BASIC_INFO basic_info = {};
+    DWORD cleared_attrs = bhfi.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY;
+    if (cleared_attrs == 0) {
+        cleared_attrs = FILE_ATTRIBUTE_NORMAL;
+    }
+    basic_info.FileAttributes = cleared_attrs;
+    return SetFileInformationByHandle(
+               target.h, FileBasicInfo, &basic_info, sizeof(basic_info)) != FALSE;
+}
+
 } // namespace
 
 bool HasColdPackage(const std::wstring& guard_dir) {
@@ -1265,7 +1334,9 @@ bool HasColdPackage(const std::wstring& guard_dir) {
     const std::wstring ext_pkg = ToExtendedLengthPath(
         GetNormalizedFullPath(pkg_path, pkg_full) ? pkg_full : pkg_path);
     DWORD attrs = GetFileAttributesW(ext_pkg.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    return attrs != INVALID_FILE_ATTRIBUTES &&
+           (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+           (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
 }
 
 bool ExtractColdPackage(const std::wstring& pkg_path, const std::wstring& dest_dir, std::wstring& out_exe_path) {
@@ -1315,9 +1386,18 @@ bool ExtractColdPackage(const std::wstring& pkg_path, const std::wstring& dest_d
         FILE_SHARE_READ,
         nullptr,
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
         nullptr));
     if (!pkg_file.Valid()) {
+        return false;
+    }
+    if (GetFileType(pkg_file.h) != FILE_TYPE_DISK) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION pkg_bhfi = {};
+    if (!GetFileInformationByHandle(pkg_file.h, &pkg_bhfi) ||
+        (pkg_bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (pkg_bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
         return false;
     }
 
@@ -1545,7 +1625,30 @@ bool CreateColdPackageFromDir(const std::wstring& src_dir, const std::wstring& p
     }
 
     std::wstring pkg_parent = GetParentDir(pkg_full);
-    if (!pkg_parent.empty() && !CreateDirectoriesRecursive(pkg_parent)) {
+    if (pkg_parent.empty() || !CreateDirectoriesRecursive(pkg_parent)) {
+        return false;
+    }
+
+    // Resolve canonical final path of pkg_parent without following reparse points.
+    // Omit FILE_SHARE_DELETE to prevent target parent directory rename/swap TOCTOU.
+    const std::wstring ext_pkg_parent = ToExtendedLengthPath(pkg_parent);
+    ScopedHandle pkg_parent_handle(CreateFileW(
+        ext_pkg_parent.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr));
+    if (!pkg_parent_handle.Valid()) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION pkg_parent_bhfi = {};
+    std::wstring pkg_parent_final;
+    if (!GetFileInformationByHandle(pkg_parent_handle.h, &pkg_parent_bhfi) ||
+        (pkg_parent_bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (pkg_parent_bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        !GetFinalPathForHandle(pkg_parent_handle.h, pkg_parent_final)) {
         return false;
     }
 
@@ -1560,11 +1663,11 @@ bool CreateColdPackageFromDir(const std::wstring& src_dir, const std::wstring& p
         const std::wstring ext_candidate = ToExtendedLengthPath(candidate);
         HANDLE h = CreateFileW(
             ext_candidate.c_str(),
-            GENERIC_WRITE | DELETE,
+            GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
             0,
             nullptr,
             CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
             nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             out_pkg.Reset(h);
@@ -1579,6 +1682,18 @@ bool CreateColdPackageFromDir(const std::wstring& src_dir, const std::wstring& p
         return false;
     }
     ScopedDeleteOnExit out_pkg_guard(out_pkg.h);
+
+    // Verify the newly created temp package handle is a regular file strictly inside pkg_parent_final.
+    BY_HANDLE_FILE_INFORMATION tmp_bhfi = {};
+    std::wstring tmp_pkg_final;
+    if (GetFileType(out_pkg.h) != FILE_TYPE_DISK ||
+        !GetFileInformationByHandle(out_pkg.h, &tmp_bhfi) ||
+        (tmp_bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (tmp_bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        !GetFinalPathForHandle(out_pkg.h, tmp_pkg_final) ||
+        !IsPathInsideDirectory(pkg_parent_final, tmp_pkg_final)) {
+        return false;
+    }
 
     // Strict whitelist: ONLY pack Clean4399Launcher.exe and the data\ directory.
     // Never pack SafeLaunchGuard.exe, .c4399pkg, or unrelated user files in guard_dir.
@@ -1703,6 +1818,11 @@ bool CreateColdPackageFromDir(const std::wstring& src_dir, const std::wstring& p
             return false;
         }
 
+        const std::wstring ext_pkg_check = ToExtendedLengthPath(pkg_full);
+        if (!VerifyExistingPkgTargetSafe(ext_pkg_check, pkg_parent_final)) {
+            return false;
+        }
+
         out_pkg_guard.Disarm();
         out_pkg.Reset();
     }
@@ -1713,12 +1833,20 @@ bool CreateColdPackageFromDir(const std::wstring& src_dir, const std::wstring& p
     constexpr DWORD kMoveRetryDelayMs = 100;
     bool moved = false;
     for (int attempt = 0; attempt < kMoveMaxAttempts; ++attempt) {
+        if (!VerifyExistingPkgTargetSafe(ext_pkg, pkg_parent_final)) {
+            break;
+        }
         if (MoveFileExW(ext_tmp_pkg.c_str(), ext_pkg.c_str(),
                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             moved = true;
             break;
         }
         const DWORD move_err = GetLastError();
+        if (move_err == ERROR_ACCESS_DENIED && attempt + 1 < kMoveMaxAttempts) {
+            if (ClearReadOnlyOnRegularTargetInDir(ext_pkg, pkg_parent_final)) {
+                continue;
+            }
+        }
         if ((move_err != ERROR_SHARING_VIOLATION && move_err != ERROR_ACCESS_DENIED) ||
             attempt + 1 >= kMoveMaxAttempts) {
             break;
@@ -1726,7 +1854,25 @@ bool CreateColdPackageFromDir(const std::wstring& src_dir, const std::wstring& p
         Sleep(kMoveRetryDelayMs);
     }
     if (!moved) {
-        DeleteFileW(ext_tmp_pkg.c_str());
+        ScopedHandle cleanup_tmp(CreateFileW(
+            ext_tmp_pkg.c_str(),
+            FILE_READ_ATTRIBUTES | DELETE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr));
+        if (cleanup_tmp.Valid() && GetFileType(cleanup_tmp.h) == FILE_TYPE_DISK) {
+            BY_HANDLE_FILE_INFORMATION cleanup_bhfi = {};
+            std::wstring cleanup_final;
+            if (GetFileInformationByHandle(cleanup_tmp.h, &cleanup_bhfi) &&
+                (cleanup_bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+                (cleanup_bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                GetFinalPathForHandle(cleanup_tmp.h, cleanup_final) &&
+                IsPathInsideDirectory(pkg_parent_final, cleanup_final)) {
+                DeleteByHandleAndClose(cleanup_tmp.h);
+            }
+        }
         return false;
     }
 
@@ -1749,15 +1895,19 @@ bool ComputeFileSha256(const std::wstring& file_path, FileSha256Digest& out_dige
         FILE_SHARE_READ,
         nullptr,
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
         nullptr));
     if (!file_handle.Valid()) {
+        return false;
+    }
+    if (GetFileType(file_handle.h) != FILE_TYPE_DISK) {
         return false;
     }
 
     BY_HANDLE_FILE_INFORMATION bhfi = {};
     if (!GetFileInformationByHandle(file_handle.h, &bhfi) ||
-        (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
         return false;
     }
 

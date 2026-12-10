@@ -14,7 +14,7 @@
    - **零系统污染**：不安装 Flash 中心、不驻留 `FlashHelperService` 后台服务、**零 `HKLM` 写入、无需管理员权限**，仅在运行期写入会话级临时 `HKCU` 键并在退出时通过 `src/cross_il_mutex.h` 统一跨 IL 互斥锁自动清理；多实例按 FIFO 顺序退出时自动将 `HKCU` 注册键平滑交接给存活会话（冷存储回写窗口内探活短路防止悬空），冷存储目录提示统一经 UI 重入保护弹窗收口，避免后启实例控件路径悬空或模态框重入。
    - **100% 保护《造梦西游》《爆枪突击》云存档**：全程使用原生 Flash ActiveX 内核运行，彻底规避 Ruffle 模拟器在老旧 ActionScript、4399 登录态或云存档回写上的兼容性风险。
 3. **可选冷存储模式（`SafeLaunchGuard.exe --pack`）：彻底规避打《永劫无间》被误扫**
-   - 运行 `SafeLaunchGuard.exe --pack` 可将启动器主体与 `data\flash\Flash.ocx` 打包为纯 C++ 二进制冷存储容器 `launcher.pkg`（无 PowerShell、无外部压缩工具依赖）。
+   - 运行 `SafeLaunchGuard.exe --pack` 可将启动器主体与整个 `data\` 目录（含 `data.json`、图标与 `data\flash\Flash.ocx`）打包为纯 C++ 二进制冷存储容器 `launcher.pkg`（无 PowerShell、无外部压缩工具依赖）。
    - 开启后，磁盘平时只保留干净的 `SafeLaunchGuard.exe` 与 `launcher.pkg`；玩 4399 时按需解包至临时会话目录并在作业对象内运行，期间对游戏列表、设置等数据的修改在正常退出后会自动经三端统一抽离至 `src/cross_il_mutex.h` 的跨 IL SDDL 互斥锁（防 High/Medium-IL 双锁分裂、末次重试回退一致与超时预算统一）与原子替换回写至 `launcher.pkg`（同步修复孤儿临时文件清理权限，异常退出拦截严格限定主进程 PID，兼容历史 GBK 编码 `data.json` 校验，且 `--silent` 静默模式下写回异常仅记日志不弹窗阻塞），创建的桌面快捷方式图标也会自动持久化至 `%APPDATA%\Clean4399Launcher\shortcut_icons\`（不会因临时目录销毁变成白板图标）；随后立刻粉碎整个会话目录——平时打《永劫无间》时磁盘上零明文 `Flash.ocx`、零残留进程、零临时痕迹，彻底避免杀软与反作弊系统误扫。
 4. **彻底告别原版 `4399Start` 的高危特征**
    - 相比原版捆绑 Cheat Engine `speedhack.dll` / `gameSpeed.dll`、易语言 + UPX 加壳、内嵌 `ESPI11.dll`、`mimalloc` 内存分配器 Hook、强制 `requireAdministrator` 提权、硬编码 RC4 密码加密及粗暴全局清缓存，新版彻底移除 Cheat Engine `speedhack.dll`、Inline Hook 与一切跨进程注入，做到 **零加壳、零跨进程注入、零第三方 DLL、普通用户权限（`asInvoker`）、源码完全公开可审计**；内置可选变速仅在用户主动选择非 1.0x 倍速时，对当前进程内私有 `Flash.ocx` 执行可还原的 IAT 时钟缩放（默认 1.0x 不启用，重置或退出时自动还原）。
@@ -74,6 +74,8 @@ Clean4399Launcher/
    - 无需手动清理进程或缓存，`SafeLaunchGuard.exe` 在主进程退出后会持续巡检作业内是否仍有可见游戏窗口，待全部可见窗口关闭（或无窗口孤儿进程宽限期满）后通过 Job Object 安全收口并清理作业内的启动器与游戏进程树（绝无后台残留），而用户显式打开的外部浏览器（4399 论坛、搜索、Edge 独立模式）与资源管理器目录已通过 Breakaway 脱出作业，不会被误杀；同时彻底删除会话临时目录，并仅清理 `4399.com` 等 4399 官方关联域名的临时缓存条目，随后安静退出。
 
 > 说明：`Clean4399Launcher.exe` 仍保留独立运行能力，并支持命令行参数（如桌面快捷方式 `Clean4399Launcher.exe --play <游戏ID>`）；但日常游玩**强烈建议统一双击 `SafeLaunchGuard.exe`**，以享受完整的作业对象进程树清场与会话隔离保护。
+>
+> **安全边界说明**：`SafeLaunchGuard.exe` 的定位是**进程生命周期托管与会话/冷存储清理跳板**，而非系统级强隔离沙箱。当前采用 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）实现进程树彻底清场与冷存储/会话目录回收，运行在当前用户的 **Medium IL** 标准令牌下并保留 `JOB_OBJECT_LIMIT_BREAKAWAY_OK`，以便正常支持通过系统默认浏览器打开外部链接、读写当前用户 `%APPDATA%` 凭据库（DPAPI）与快捷方式图标，以及管理会话级临时 `HKCU` Flash 隔离键（不强行施加 Restricted Token / Low IL 或破坏正常交互的 UI 限制）。
 
 ### 第 3 步：游戏窗口内置实用功能
 
@@ -96,7 +98,7 @@ Clean4399Launcher/
    SafeLaunchGuard.exe --pack
    ```
 3. 跳板会使用内置纯 C++ 二进制打包器（不调用 PowerShell 或任何外部工具），将运行所需文件封装为同目录下的单一冷存储文件 **`launcher.pkg`**。
-4. 打包完成后，你可以将散落的 `Clean4399Launcher.exe` 与 `data\flash\Flash.ocx` 移走或删除，仅保留 `SafeLaunchGuard.exe` 与 `launcher.pkg`（以及你的游戏配置数据）。
+4. 打包完成后，`Clean4399Launcher.exe` 与整个 `data\` 目录（含 `data.json`、图标与 `data\flash\Flash.ocx`）均已封入 `launcher.pkg`，你可以将同级散落的 `Clean4399Launcher.exe` 与 `data\` 目录一并移走或删除，仅保留 `SafeLaunchGuard.exe` 与 `launcher.pkg`（启用冷存储模式后，同级散落的 `data\` 不会被读取，游戏列表与配置修改会在退出时自动回写至 `launcher.pkg`）。
 
 ### 运行与防误扫原理
 
