@@ -19,8 +19,8 @@ CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
 
 // Version Information
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 3,3,49,0
- PRODUCTVERSION 3,3,49,0
+ FILEVERSION 3,3,50,0
+ PRODUCTVERSION 3,3,50,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS VS_FF_DEBUG
@@ -37,12 +37,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Clean4399 Project\0"
             VALUE "FileDescription",  "Clean Native Win32 4399 Launcher\0"
-            VALUE "FileVersion",      "3.3.49.0\0"
+            VALUE "FileVersion",      "3.3.50.0\0"
             VALUE "InternalName",     "Clean4399Launcher\0"
             VALUE "LegalCopyright",   "Open Source Clean Win32 Implementation\0"
             VALUE "OriginalFilename", "Clean4399Launcher.exe\0"
             VALUE "ProductName",      "4399纯净页游启动器\0"
-            VALUE "ProductVersion",   "3.3.49.0\0"
+            VALUE "ProductVersion",   "3.3.50.0\0"
         END
     END
     BLOCK "VarFileInfo"

@@ -4,7 +4,7 @@
 CXX          := i686-w64-mingw32-g++
 WINDRES      := i686-w64-mingw32-windres
 PYTHON       := python3
-APP_VERSION  ?= 3.3.49.0
+APP_VERSION  ?= 3.3.50.0
 
 LAUNCHER_TARGET := Clean4399Launcher.exe
 GUARD_TARGET    := SafeLaunchGuard.exe

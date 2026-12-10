@@ -16,7 +16,7 @@
 namespace clean4399 {
 
 constexpr const wchar_t* APP_NAME = L"4399纯净页游启动器";
-constexpr const wchar_t* APP_VERSION = L"3.3.49";
+constexpr const wchar_t* APP_VERSION = L"3.3.50";
 constexpr wchar_t kLauncherMainWindowClass[] = L"Clean4399LauncherMainWnd";
 
 struct GameEntry {

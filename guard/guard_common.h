@@ -20,7 +20,7 @@
 namespace guard {
 
 inline constexpr const wchar_t* GUARD_NAME = L"4399纯净跳板 (SafeLaunchGuard)";
-inline constexpr const wchar_t* GUARD_VERSION = L"3.3.49.0";
+inline constexpr const wchar_t* GUARD_VERSION = L"3.3.50.0";
 
 struct SessionContext {
     std::wstring guard_exe_path;

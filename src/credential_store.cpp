@@ -1156,7 +1156,7 @@ bool SaveAccountsLocked(const std::vector<AccountEntry>& accounts) {
         temp_path = BuildUniqueTempPath(vault_path);
         file.Reset(CreateFileW(
             temp_path.c_str(),
-            GENERIC_WRITE,
+            GENERIC_WRITE | FILE_READ_ATTRIBUTES,
             0,
             sa,
             CREATE_NEW,
@@ -1173,7 +1173,7 @@ bool SaveAccountsLocked(const std::vector<AccountEntry>& accounts) {
             sa = nullptr;
             file.Reset(CreateFileW(
                 temp_path.c_str(),
-                GENERIC_WRITE,
+                GENERIC_WRITE | FILE_READ_ATTRIBUTES,
                 0,
                 nullptr,
                 CREATE_NEW,
