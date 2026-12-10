@@ -61,9 +61,6 @@ public:
     }
 
     void Reset(T* ptr = nullptr) noexcept {
-        if (ptr_ == ptr) {
-            return;
-        }
         T* old = ptr_;
         ptr_ = ptr;
         if (old) {
