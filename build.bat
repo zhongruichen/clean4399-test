@@ -14,7 +14,7 @@ echo.
 
 set "LAUNCHER_TARGET=Clean4399Launcher.exe"
 set "GUARD_TARGET=SafeLaunchGuard.exe"
-set "EXPECTED_VERSION=3.3.49.0"
+set "EXPECTED_VERSION=3.3.50.0"
 set "OBJ_DIR=obj"
 set "LAUNCHER_OBJ_DIR=%OBJ_DIR%\launcher"
 set "GUARD_OBJ_DIR=%OBJ_DIR%\guard"

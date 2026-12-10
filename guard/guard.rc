@@ -9,8 +9,8 @@
 
 // Version information
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 3,3,49,0
- PRODUCTVERSION 3,3,49,0
+ FILEVERSION 3,3,50,0
+ PRODUCTVERSION 3,3,50,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -27,12 +27,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Clean4399 Project"
             VALUE "FileDescription", "Native Win32 Job Sandbox Guard"
-            VALUE "FileVersion", "3.3.49.0"
+            VALUE "FileVersion", "3.3.50.0"
             VALUE "InternalName", "SafeLaunchGuard"
             VALUE "LegalCopyright", "Open Source Clean Win32 Implementation"
             VALUE "OriginalFilename", "SafeLaunchGuard.exe"
             VALUE "ProductName", "4399纯净跳板 SafeLaunchGuard"
-            VALUE "ProductVersion", "3.3.49.0"
+            VALUE "ProductVersion", "3.3.50.0"
         END
     END
     BLOCK "VarFileInfo"
