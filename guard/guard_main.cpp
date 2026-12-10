@@ -3,6 +3,7 @@
 #include "../src/cross_il_mutex.h"
 
 #include <shellapi.h>
+#include <algorithm>
 #include <cwchar>
 #include <iterator>
 #include <utility>
@@ -483,10 +484,255 @@ std::wstring GetExecutablePath() {
     }
 }
 
-bool FileExists(const std::wstring& path) {
-    const std::wstring ext_path = guard::ToExtendedLengthPath(path);
-    const DWORD attrs = GetFileAttributesW(ext_path.c_str());
-    return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
+bool GetVerifiedDirFinalPath(const std::wstring& dir_path, std::wstring& out_final) {
+    out_final.clear();
+    if (dir_path.empty()) {
+        return false;
+    }
+    const std::wstring ext_dir = guard::ToExtendedLengthPath(dir_path);
+    if (ext_dir.empty()) {
+        return false;
+    }
+    Clean4399::ScopedKernelHandle hDir(CreateFileW(
+        ext_dir.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr));
+    if (hDir.Get() == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION dir_info = {};
+    if (!GetFileInformationByHandle(hDir.Get(), &dir_info)) {
+        return false;
+    }
+    if ((dir_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (dir_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return false;
+    }
+    return guard::GetFinalPathForHandle(hDir.Get(), out_final);
+}
+
+bool IsFinalPathStrictlyInsideDir(const std::wstring& final_path, const std::wstring& dir_final) {
+    if (final_path.empty() || dir_final.empty()) {
+        return false;
+    }
+    std::wstring prefix = dir_final;
+    if (prefix.back() != L'\\') {
+        prefix.push_back(L'\\');
+    }
+    if (final_path.size() <= prefix.size()) {
+        return false;
+    }
+    return CompareStringOrdinal(
+               final_path.c_str(), static_cast<int>(prefix.size()),
+               prefix.c_str(), static_cast<int>(prefix.size()),
+               TRUE) == CSTR_EQUAL;
+}
+
+bool VerifyRegularDiskFileInDirFinal(const std::wstring& file_path,
+                                     const std::wstring& expected_dir_final) {
+    if (file_path.empty() || expected_dir_final.empty()) {
+        return false;
+    }
+    const std::wstring ext_path = guard::ToExtendedLengthPath(file_path);
+    if (ext_path.empty()) {
+        return false;
+    }
+    Clean4399::ScopedKernelHandle hFile(CreateFileW(
+        ext_path.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr));
+    if (hFile.Get() == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    if (GetFileType(hFile.Get()) != FILE_TYPE_DISK) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info = {};
+    if (!GetFileInformationByHandle(hFile.Get(), &info)) {
+        return false;
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return false;
+    }
+    std::wstring file_final;
+    if (!guard::GetFinalPathForHandle(hFile.Get(), file_final)) {
+        return false;
+    }
+    return IsFinalPathStrictlyInsideDir(file_final, expected_dir_final);
+}
+
+bool VerifyTargetExecutableInDir(const std::wstring& exe_path, const std::wstring& expected_dir) {
+    std::wstring dir_final;
+    if (!GetVerifiedDirFinalPath(expected_dir, dir_final)) {
+        return false;
+    }
+    return VerifyRegularDiskFileInDirFinal(exe_path, dir_final);
+}
+
+struct ColdBinaryEntry {
+    std::wstring rel_path;
+    guard::FileSha256Digest digest;
+
+    bool operator==(const ColdBinaryEntry& other) const noexcept {
+        return rel_path == other.rel_path && digest == other.digest;
+    }
+};
+
+struct ColdBinaryBaseline {
+    std::vector<ColdBinaryEntry> entries;
+    bool valid = false;
+
+    bool operator==(const ColdBinaryBaseline& other) const noexcept {
+        return valid == other.valid && entries == other.entries;
+    }
+    bool operator!=(const ColdBinaryBaseline& other) const noexcept {
+        return !(*this == other);
+    }
+};
+
+std::wstring ToLowerCopy(std::wstring text) {
+    if (!text.empty()) {
+        CharLowerBuffW(&text[0], static_cast<DWORD>(text.size()));
+    }
+    return text;
+}
+
+bool ScanFlashBinaryEntriesRecursive(const std::wstring& dir_path,
+                                     const std::wstring& rel_prefix,
+                                     const std::wstring& session_root_final,
+                                     std::vector<ColdBinaryEntry>& out_entries,
+                                     int depth) {
+    constexpr int kMaxFlashScanDepth = 16;
+    if (depth >= kMaxFlashScanDepth) {
+        return false;
+    }
+
+    std::wstring dir_final;
+    if (!GetVerifiedDirFinalPath(dir_path, dir_final) ||
+        !IsFinalPathStrictlyInsideDir(dir_final, session_root_final)) {
+        return false;
+    }
+
+    const std::wstring pattern = guard::ToExtendedLengthPath(guard::JoinPath(dir_path, L"*"));
+    if (pattern.empty()) {
+        return false;
+    }
+
+    WIN32_FIND_DATAW fd = {};
+    HANDLE raw_find = FindFirstFileW(pattern.c_str(), &fd);
+    if (raw_find == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        return err == ERROR_FILE_NOT_FOUND;
+    }
+
+    struct ScopedFindClose {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        ~ScopedFindClose() {
+            if (h != INVALID_HANDLE_VALUE && h != nullptr) {
+                FindClose(h);
+            }
+        }
+    } find_guard{raw_find};
+
+    do {
+        if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) {
+            continue;
+        }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return false;
+        }
+
+        const std::wstring child_full = guard::JoinPath(dir_path, fd.cFileName);
+        const std::wstring child_rel =
+            rel_prefix.empty() ? std::wstring(fd.cFileName) : (rel_prefix + L"\\" + fd.cFileName);
+
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if (!ScanFlashBinaryEntriesRecursive(
+                    child_full, child_rel, session_root_final, out_entries, depth + 1)) {
+                return false;
+            }
+        } else {
+            if (!VerifyRegularDiskFileInDirFinal(child_full, session_root_final)) {
+                return false;
+            }
+            guard::FileSha256Digest digest;
+            if (!guard::ComputeFileSha256(child_full, digest)) {
+                return false;
+            }
+            ColdBinaryEntry entry;
+            entry.rel_path = ToLowerCopy(L"data\\flash\\" + child_rel);
+            entry.digest = digest;
+            out_entries.push_back(std::move(entry));
+        }
+    } while (FindNextFileW(find_guard.h, &fd));
+
+    return GetLastError() == ERROR_NO_MORE_FILES;
+}
+
+bool ComputeColdBinaryBaseline(const std::wstring& session_root,
+                               const std::wstring& exe_path,
+                               ColdBinaryBaseline& out_baseline) {
+    out_baseline = {};
+    if (session_root.empty() || exe_path.empty()) {
+        return false;
+    }
+
+    std::wstring session_root_final;
+    if (!GetVerifiedDirFinalPath(session_root, session_root_final)) {
+        return false;
+    }
+
+    if (!VerifyRegularDiskFileInDirFinal(exe_path, session_root_final)) {
+        return false;
+    }
+
+    guard::FileSha256Digest exe_digest;
+    if (!guard::ComputeFileSha256(exe_path, exe_digest)) {
+        return false;
+    }
+
+    std::vector<ColdBinaryEntry> entries;
+    ColdBinaryEntry exe_entry;
+    exe_entry.rel_path = L"__target_exe__";
+    exe_entry.digest = exe_digest;
+    entries.push_back(std::move(exe_entry));
+
+    const std::wstring data_dir = guard::JoinPath(session_root, L"data");
+    const std::wstring flash_dir = guard::JoinPath(data_dir, L"flash");
+    const std::wstring ext_flash_dir = guard::ToExtendedLengthPath(flash_dir);
+    const DWORD flash_attrs = GetFileAttributesW(ext_flash_dir.c_str());
+    if (flash_attrs == INVALID_FILE_ATTRIBUTES) {
+        const DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+            return false;
+        }
+    } else {
+        if ((flash_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+            (flash_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return false;
+        }
+        if (!ScanFlashBinaryEntriesRecursive(
+                flash_dir, std::wstring(), session_root_final, entries, 0)) {
+            return false;
+        }
+    }
+
+    std::sort(entries.begin(), entries.end(), [](const ColdBinaryEntry& a, const ColdBinaryEntry& b) {
+        return a.rel_path < b.rel_path;
+    });
+
+    out_baseline.entries = std::move(entries);
+    out_baseline.valid = true;
+    return true;
 }
 
 std::wstring QuoteArgIfNeeded(const std::wstring& arg) {
@@ -615,7 +861,7 @@ LaunchOptions ParseCommandLine() {
 
 int HandlePackMode(const std::wstring& guard_dir, bool silent) {
     const std::wstring launcher_exe = guard::JoinPath(guard_dir, kTargetLauncherExe);
-    if (!FileExists(launcher_exe)) {
+    if (!VerifyTargetExecutableInDir(launcher_exe, guard_dir)) {
         ShowErrorPopup(
             silent,
             L"未在当前目录找到 " + std::wstring(kTargetLauncherExe) +
@@ -655,6 +901,7 @@ int HandlePackMode(const std::wstring& guard_dir, bool silent) {
 void SyncColdPackageIfModified(const guard::SessionContext& ctx,
                                const guard::ColdDataSnapshot& initial_snapshot,
                                const guard::FileSha256Digest& initial_pkg_digest,
+                               const ColdBinaryBaseline& initial_binary_baseline,
                                const std::wstring& pkg_path,
                                bool silent) noexcept {
     if (!ctx.used_cold_storage ||
@@ -671,7 +918,7 @@ void SyncColdPackageIfModified(const guard::SessionContext& ctx,
         return;
     }
 
-    if (!initial_snapshot.valid || !initial_pkg_digest.valid) {
+    if (!initial_snapshot.valid || !initial_pkg_digest.valid || !initial_binary_baseline.valid) {
         return;
     }
 
@@ -696,6 +943,19 @@ void SyncColdPackageIfModified(const guard::SessionContext& ctx,
                 ctx,
                 silent,
                 L"检测到 data\\data.json 结构校验失败，为防止损坏数据，本次自定义改动未写入 launcher.pkg，已保留原冷存储包。");
+            return;
+        }
+
+        ColdBinaryBaseline final_binary_baseline;
+        if (!ComputeColdBinaryBaseline(
+                ctx.session_temp_dir, ctx.target_exe_path, final_binary_baseline) ||
+            final_binary_baseline != initial_binary_baseline) {
+            OutputDebugStringW(
+                L"[SafeLaunchGuard] Cold-storage binary payload SHA-256 baseline mismatch (Clean4399Launcher.exe or data\\flash\\* modified/added/removed); refusing launcher.pkg writeback.\n");
+            ShowWritebackWarning(
+                ctx,
+                silent,
+                L"检测到冷存储二进制负载（Clean4399Launcher.exe 或 data\\flash\\*）在会话期间被修改或增删，为防止污染冷存储包，本次改动未写入 launcher.pkg，已保留原文件。");
             return;
         }
 
@@ -810,6 +1070,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
 
         guard::ColdDataSnapshot initial_cold_snapshot;
         guard::FileSha256Digest initial_pkg_digest;
+        ColdBinaryBaseline initial_binary_baseline;
         std::wstring cold_pkg_path;
 
         if (guard::HasColdPackage(ctx.guard_dir)) {
@@ -835,7 +1096,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
                 }
                 const bool extracted =
                     guard::ExtractColdPackage(cold_pkg_path, ctx.session_temp_dir, extracted_exe) &&
-                    !extracted_exe.empty() && FileExists(extracted_exe);
+                    !extracted_exe.empty() &&
+                    VerifyTargetExecutableInDir(extracted_exe, ctx.session_temp_dir);
                 pkg_lock.Release();
                 if (!extracted) {
                     // Skip unnecessary full WinINet cache scan when cold extraction fails before launch.
@@ -856,9 +1118,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
                 OutputDebugStringW(
                     L"[SafeLaunchGuard] Failed to compute initial cold-storage snapshot; auto writeback disabled for this session.\n");
             }
+            if (!ComputeColdBinaryBaseline(
+                    ctx.session_temp_dir, ctx.target_exe_path, initial_binary_baseline)) {
+                OutputDebugStringW(
+                    L"[SafeLaunchGuard] Failed to compute initial cold-storage binary SHA-256 baseline; auto writeback disabled for this session.\n");
+            }
         } else {
             const std::wstring direct_exe = guard::JoinPath(ctx.guard_dir, kTargetLauncherExe);
-            if (!FileExists(direct_exe)) {
+            if (!VerifyTargetExecutableInDir(direct_exe, ctx.guard_dir)) {
                 RunCleanupOnce(ctx, false);
                 cleanup_guard.Dismiss();
                 ShowErrorPopup(
@@ -876,7 +1143,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
         const bool ok = guard::RunInJobSandbox(ctx, opts.extra_args, sandbox_error);
 
         SyncColdPackageIfModified(
-            ctx, initial_cold_snapshot, initial_pkg_digest, cold_pkg_path, opts.silent);
+            ctx,
+            initial_cold_snapshot,
+            initial_pkg_digest,
+            initial_binary_baseline,
+            cold_pkg_path,
+            opts.silent);
 
         RunCleanupOnce(ctx, ctx.launched_target);
         cleanup_guard.Dismiss();
