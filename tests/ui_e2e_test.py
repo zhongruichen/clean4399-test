@@ -224,6 +224,19 @@ def wait_window_closed(hwnd: int, timeout: float = 10.0) -> bool:
     return False
 
 
+def dismiss_any_msgbox(pid: int, timeout: float = 3.0) -> bool:
+    mb = wait_for_window(pid, class_name="#32770", timeout=timeout)
+    if not mb:
+        return False
+    if user32.GetDlgItem(mb, IDOK):
+        click_button_async(mb, IDOK)
+    elif user32.GetDlgItem(mb, IDYES):
+        click_button_async(mb, IDYES)
+    else:
+        user32.PostMessageW(mb, WM_CLOSE, 0, 0)
+    return wait_window_closed(mb, timeout=5.0)
+
+
 def get_listview_count(lv_hwnd: int) -> int:
     return int(user32.SendMessageW(lv_hwnd, LVM_GETITEMCOUNT, 0, 0))
 
@@ -313,7 +326,6 @@ def run_launcher_ui_tests(work_dir: Path, fake_appdata: Path):
         restore_mb = wait_for_window(proc.pid, class_name="#32770", timeout=8.0)
         restore_ok = False
         if restore_mb:
-            # Cancel restore via IDNO (or IDCANCEL)
             if user32.GetDlgItem(restore_mb, IDNO):
                 click_button_async(restore_mb, IDNO)
             else:
@@ -487,44 +499,41 @@ def run_game_window_e2e_test(work_dir: Path, fake_appdata: Path):
         time.sleep(1.5)
         capture_screen("03_game_window")
 
-        # Test Topmost toggle
+        # Test Topmost toggle (non-modal)
         ex_before = user32.GetWindowLongW(gw_hwnd, GWL_EXSTYLE)
-        user32.SendMessageW(gw_hwnd, WM_COMMAND, IDM_GAME_TOPMOST, 0)
-        time.sleep(0.2)
+        user32.PostMessageW(gw_hwnd, WM_COMMAND, IDM_GAME_TOPMOST, 0)
+        time.sleep(0.4)
         ex_after = user32.GetWindowLongW(gw_hwnd, GWL_EXSTYLE)
-        user32.SendMessageW(gw_hwnd, WM_COMMAND, IDM_GAME_TOPMOST, 0)
-        time.sleep(0.2)
+        user32.PostMessageW(gw_hwnd, WM_COMMAND, IDM_GAME_TOPMOST, 0)
+        time.sleep(0.3)
         topmost_toggled = ((ex_before & WS_EX_TOPMOST) != (ex_after & WS_EX_TOPMOST))
 
-        # Test Speed 2.0x -> 1.0x and Trim Memory (must not crash)
-        user32.SendMessageW(gw_hwnd, WM_COMMAND, IDM_SPEED_20, 0)
-        time.sleep(0.2)
-        user32.SendMessageW(gw_hwnd, WM_COMMAND, IDM_SPEED_10, 0)
-        time.sleep(0.2)
-        user32.SendMessageW(gw_hwnd, WM_COMMAND, IDM_GAME_TRIM_MEM, 0)
-        time.sleep(0.2)
+        # Test Speed 2.0x -> 1.0x (use PostMessageW + dismiss any alert if Flash not yet active)
+        user32.PostMessageW(gw_hwnd, WM_COMMAND, IDM_SPEED_20, 0)
+        time.sleep(0.4)
+        dismiss_any_msgbox(proc.pid, timeout=1.0)
+        user32.PostMessageW(gw_hwnd, WM_COMMAND, IDM_SPEED_10, 0)
+        time.sleep(0.4)
+        dismiss_any_msgbox(proc.pid, timeout=1.0)
+
+        # Test Trim Memory (pops up modal MessageBoxW "已完成当前进程内存优化。")
+        user32.PostMessageW(gw_hwnd, WM_COMMAND, IDM_GAME_TRIM_MEM, 0)
+        trim_ok = dismiss_any_msgbox(proc.pid, timeout=6.0)
 
         # Test About dialog via menu IDM_OPT_ABOUT
         user32.PostMessageW(gw_hwnd, WM_COMMAND, IDM_OPT_ABOUT, 0)
-        about_mb = wait_for_window(proc.pid, class_name="#32770", timeout=8.0)
-        about_ok = False
-        if about_mb:
-            user32.PostMessageW(about_mb, WM_COMMAND, IDOK, 0)
-            wait_window_closed(about_mb, timeout=5.0)
-            about_ok = True
+        about_ok = dismiss_any_msgbox(proc.pid, timeout=6.0)
 
         # Close Game Window cleanly
         user32.PostMessageW(gw_hwnd, WM_CLOSE, 0, 0)
         time.sleep(0.5)
-        confirm_mb = find_windows_for_pid(proc.pid, class_name="#32770", visible_only=True)
-        if confirm_mb:
-            click_button_async(confirm_mb[0], IDYES)
+        dismiss_any_msgbox(proc.pid, timeout=2.0)
         exit_code = proc.wait(timeout=15)
 
-        if topmost_toggled and about_ok and exit_code == 0:
+        if topmost_toggled and trim_ok and about_ok and exit_code == 0:
             log_pass("UI8_GameWindow_Menus", f"GameWindow (--play {first_id}) launched, Topmost/Speed/TrimMem/About verified, exited 0")
         else:
-            log_fail("UI8_GameWindow_Menus", f"topmost={topmost_toggled}, about={about_ok}, exit={exit_code}")
+            log_fail("UI8_GameWindow_Menus", f"topmost={topmost_toggled}, trim={trim_ok}, about={about_ok}, exit={exit_code}")
     finally:
         if proc.poll() is None:
             proc.terminate()
