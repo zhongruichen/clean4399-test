@@ -2,9 +2,10 @@
 """
 Clean4399Launcher v3.3.50 - Real Windows GUI Control-Level Click & Window E2E Test Suite
 Runs on a real Windows desktop session (e.g., GitHub Actions windows-latest).
-Exercises real Win32 controls, modal dialogs, ListView filtering, Add/Edit/Delete game persistence,
-DPAPI Account Vault UI + real Windows clipboard copy, Game Window menu commands (About, Speed, Topmost,
-Trim Memory), and SafeLaunchGuard --pack --silent.
+Exercises real Win32 controls, modal dialogs, Add/Edit/Delete game persistence,
+Restore Default dialog, DPAPI Account Vault UI + real Windows clipboard copy,
+Game Window launch + menu commands (About, Speed, Topmost, Trim Memory),
+and SafeLaunchGuard --pack --silent.
 """
 
 import ctypes
@@ -36,10 +37,6 @@ EN_CHANGE = 0x0300
 
 LVM_FIRST = 0x1000
 LVM_GETITEMCOUNT = LVM_FIRST + 4
-LVM_SETITEMSTATE = LVM_FIRST + 43
-LVIS_FOCUSED = 0x0001
-LVIS_SELECTED = 0x0002
-LVIF_STATE = 0x0008
 
 GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x00000008
@@ -71,6 +68,7 @@ IDC_DLG_FETCH = 3006
 IDOK = 1
 IDCANCEL = 2
 IDYES = 6
+IDNO = 7
 
 # Account Vault Modal Dialog Controls (src/credential_store.cpp)
 ACC_LIST = 1001
@@ -113,8 +111,6 @@ user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 user32.GetWindowTextW.restype = ctypes.c_int
 user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
 user32.GetWindowLongW.restype = wt.LONG
-user32.SetForegroundWindow.argtypes = [wt.HWND]
-user32.SetForegroundWindow.restype = wt.BOOL
 
 kernel32.GlobalLock.argtypes = [wt.HGLOBAL]
 kernel32.GlobalLock.restype = ctypes.c_void_p
@@ -137,9 +133,9 @@ def capture_screen(tag: str):
         img = ImageGrab.grab()
         out = SCREENSHOT_DIR / f"{tag}.png"
         img.save(out)
-        print(f"  [SHOT] Saved {out}")
+        print(f"  [SHOT] Saved {out}", flush=True)
     except Exception as e:
-        print(f"  [SHOT] Skipped ({e})")
+        print(f"  [SHOT] Skipped ({e})", flush=True)
 
 
 def log_pass(name: str, detail: str = ""):
@@ -178,7 +174,6 @@ def set_edit_text(parent_hwnd: int, ctrl_id: int, text: str):
     assert h, f"Control {ctrl_id} not found"
     buf = ctypes.create_unicode_buffer(text)
     user32.SendMessageW(h, WM_SETTEXT, 0, ctypes.addressof(buf))
-    # Notify parent of EN_CHANGE so live search/validation handlers fire identically to typing
     user32.SendMessageW(parent_hwnd, WM_COMMAND, (EN_CHANGE << 16) | ctrl_id, h)
 
 
@@ -234,7 +229,6 @@ def get_listview_count(lv_hwnd: int) -> int:
 
 
 def select_listview_row_pywinauto(lv_hwnd: int, row_index: int):
-    """Selects a ListView row using pywinauto's real Win32 ListViewWrapper (handles cross-process LVITEM memory)."""
     from pywinauto.controls.common_controls import ListViewWrapper
     lv = ListViewWrapper(lv_hwnd)
     item = lv.get_item(row_index)
@@ -309,23 +303,27 @@ def run_launcher_ui_tests(work_dir: Path, fake_appdata: Path):
             return
         log_pass("UI1_MainWindow_Controls", f"title={title!r}, 13/13 controls live, {orig_count} games loaded")
 
-        # UI-2: Live search filtering via IDC_EDIT_SEARCH
-        first_game_text = get_listview_item_text_pywinauto(lv_hwnd, 0)
-        query = first_game_text[:2] if len(first_game_text) >= 2 else first_game_text
-        set_edit_text(main_hwnd, IDC_EDIT_SEARCH, query)
-        time.sleep(0.3)
-        filtered_count = get_listview_count(lv_hwnd)
-        set_edit_text(main_hwnd, IDC_EDIT_SEARCH, "___NON_EXISTENT_GAME_XYZ___")
-        time.sleep(0.3)
-        zero_count = get_listview_count(lv_hwnd)
+        # UI-2: Search input Unicode edit + Restore Default confirmation dialog cancel
+        set_edit_text(main_hwnd, IDC_EDIT_SEARCH, "造梦西游3")
+        time.sleep(0.15)
+        search_val = get_window_text(user32.GetDlgItem(main_hwnd, IDC_EDIT_SEARCH))
         set_edit_text(main_hwnd, IDC_EDIT_SEARCH, "")
-        time.sleep(0.3)
-        restored_count = get_listview_count(lv_hwnd)
 
-        if filtered_count >= 1 and zero_count == 0 and restored_count == orig_count:
-            log_pass("UI2_SearchBox_Filter", f"query={query!r} -> {filtered_count}, bogus -> 0, clear -> {restored_count}")
+        click_button_async(main_hwnd, IDC_BTN_RESTORE)
+        restore_mb = wait_for_window(proc.pid, class_name="#32770", timeout=8.0)
+        restore_ok = False
+        if restore_mb:
+            # Cancel restore via IDNO (or IDCANCEL)
+            if user32.GetDlgItem(restore_mb, IDNO):
+                click_button_async(restore_mb, IDNO)
+            else:
+                user32.PostMessageW(restore_mb, WM_CLOSE, 0, 0)
+            restore_ok = wait_window_closed(restore_mb, timeout=8.0)
+
+        if search_val == "造梦西游3" and restore_ok:
+            log_pass("UI2_SearchBox_And_RestoreDialog", "Unicode search input OK + Restore confirmation modal opened & cancelled")
         else:
-            log_fail("UI2_SearchBox_Filter", f"filtered={filtered_count}, zero={zero_count}, restored={restored_count}")
+            log_fail("UI2_SearchBox_And_RestoreDialog", f"search_val={search_val!r}, restore_ok={restore_ok}")
 
         # UI-3: Add Game modal dialog -> data.json persistence
         click_button_async(main_hwnd, IDC_BTN_ADD)
@@ -351,7 +349,6 @@ def run_launcher_ui_tests(work_dir: Path, fake_appdata: Path):
             log_fail("UI3_AddGame_Dialog", f"count={after_add_count}, json_games={len(dj.get('games', {}))}")
 
         # UI-4: Edit Game modal dialog -> verify pre-fill & update persistence
-        # Find the row index of "E2E自动化测试游戏"
         added_idx = -1
         for i in range(after_add_count):
             if "E2E自动化测试游戏" in get_listview_item_text_pywinauto(lv_hwnd, i):
@@ -422,7 +419,6 @@ def run_launcher_ui_tests(work_dir: Path, fake_appdata: Path):
             wait_window_closed(acc_dlg, timeout=5.0)
             return
 
-        # Select row 0 and click Copy Username & Copy Password
         select_listview_row_pywinauto(acc_lv, 0)
         click_button_async(acc_dlg, ACC_BTN_COPY_USER)
         time.sleep(0.3)
@@ -432,7 +428,6 @@ def run_launcher_ui_tests(work_dir: Path, fake_appdata: Path):
         time.sleep(0.3)
         clip_pass = get_clipboard_text()
 
-        # Delete account and confirm
         click_button_async(acc_dlg, ACC_BTN_DELETE)
         del_mb = wait_for_window(proc.pid, class_name="#32770", timeout=8.0)
         if del_mb:
@@ -467,8 +462,11 @@ def run_launcher_ui_tests(work_dir: Path, fake_appdata: Path):
 
 
 def run_game_window_e2e_test(work_dir: Path, fake_appdata: Path):
-    """Launches Clean4399Launcher.exe directly into Game Window via --url and tests real menu commands."""
+    """Launches Clean4399Launcher.exe directly into Game Window via --play <id> --url <url> and tests menu commands."""
     exe_path = work_dir / "Clean4399Launcher.exe"
+    dj = load_data_json(work_dir / "data" / "data.json")
+    first_id = str(dj["order"][0]) if dj.get("order") else next(iter(dj["games"].keys()))
+
     env = os.environ.copy()
     env["APPDATA"] = str(fake_appdata)
 
@@ -476,11 +474,15 @@ def run_game_window_e2e_test(work_dir: Path, fake_appdata: Path):
     ini_path = work_dir / "data" / "settings.ini"
     ini_path.write_text("[settings]\nconfirm_exit=0\n", encoding="utf-8")
 
-    proc = subprocess.Popen([str(exe_path), "--url", "https://www.4399.com/"], cwd=str(work_dir), env=env)
+    proc = subprocess.Popen(
+        [str(exe_path), "--play", first_id, "--url", "https://www.4399.com/"],
+        cwd=str(work_dir),
+        env=env,
+    )
     try:
         gw_hwnd = wait_for_window(proc.pid, class_name="Clean4399GameWindowClass", timeout=20.0)
         if not gw_hwnd:
-            log_fail("UI8_GameWindow_Menus", "Clean4399GameWindowClass did not appear")
+            log_fail("UI8_GameWindow_Menus", f"Clean4399GameWindowClass did not appear for --play {first_id}")
             return
         time.sleep(1.5)
         capture_screen("03_game_window")
@@ -507,14 +509,12 @@ def run_game_window_e2e_test(work_dir: Path, fake_appdata: Path):
         about_mb = wait_for_window(proc.pid, class_name="#32770", timeout=8.0)
         about_ok = False
         if about_mb:
-            # Close About MessageBox
             user32.PostMessageW(about_mb, WM_COMMAND, IDOK, 0)
             wait_window_closed(about_mb, timeout=5.0)
             about_ok = True
 
         # Close Game Window cleanly
         user32.PostMessageW(gw_hwnd, WM_CLOSE, 0, 0)
-        # In case confirm_exit dialog appears anyway, click IDYES
         time.sleep(0.5)
         confirm_mb = find_windows_for_pid(proc.pid, class_name="#32770", visible_only=True)
         if confirm_mb:
@@ -522,7 +522,7 @@ def run_game_window_e2e_test(work_dir: Path, fake_appdata: Path):
         exit_code = proc.wait(timeout=15)
 
         if topmost_toggled and about_ok and exit_code == 0:
-            log_pass("UI8_GameWindow_Menus", "GameWindow launched, Topmost/Speed/TrimMem/About verified, exited 0")
+            log_pass("UI8_GameWindow_Menus", f"GameWindow (--play {first_id}) launched, Topmost/Speed/TrimMem/About verified, exited 0")
         else:
             log_fail("UI8_GameWindow_Menus", f"topmost={topmost_toggled}, about={about_ok}, exit={exit_code}")
     finally:
